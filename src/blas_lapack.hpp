@@ -85,6 +85,14 @@ inline void sgemm_atb(int m, int n, int k, const float* A, int lda,
               1.0f, A, lda, B, ldb, 0.0f, C, ldc);
 }
 
+// Compute C = alpha * A * B where A is (m x k) col-major, B is (k x n) col-major, C is (m x n) col-major.
+inline void sgemm_ab(int m, int n, int k, float alpha, const float* A, int lda,
+                     const float* B, int ldb, float* C, int ldc) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
+  cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, n, k,
+              alpha, A, lda, B, ldb, 0.0f, C, ldc);
+}
+
 // Compute C = alpha * op(A) * op(B) + beta * C (col-major double).
 inline void dgemm_cm(bool transA, bool transB, int m, int n, int k,
                      double alpha, const double* A, int lda,
@@ -138,6 +146,36 @@ inline void sym_eigenvalues_float(int n, float* A, int lda, float* w, FloatEigen
 
   ssyevd_(&jobz, &uplo, &ln, A, &llda, w, ws.work.data(), &lwork, ws.iwork.data(), &liwork, &info);
   if (info != 0) throw std::runtime_error("ssyevd failed: info=" + std::to_string(info));
+}
+
+// Compute eigenvalues (ascending) and eigenvectors (overwriting A) of symmetric float matrix A (n x n col-major, lower).
+inline void sym_eigen_float(int n, float* A, int lda, float* w, FloatEigenWorkspace& ws) {
+  if (n <= 0) return;
+  if (n == 1) {
+    w[0] = A[0];
+    A[0] = 1.0f;
+    return;
+  }
+  char jobz = 'V';
+  char uplo = 'L';
+  lapack_int_t ln = static_cast<lapack_int_t>(n);
+  lapack_int_t llda = static_cast<lapack_int_t>(lda);
+  lapack_int_t info = 0;
+
+  lapack_int_t lwork_query = -1;
+  lapack_int_t liwork_query = -1;
+  float work_opt = 0.0f;
+  lapack_int_t iwork_opt = 0;
+  ssyevd_(&jobz, &uplo, &ln, A, &llda, w, &work_opt, &lwork_query, &iwork_opt, &liwork_query, &info);
+  if (info != 0) throw std::runtime_error("ssyevd('V') workspace query failed: info=" + std::to_string(info));
+
+  lapack_int_t lwork = std::max<lapack_int_t>(static_cast<lapack_int_t>(work_opt) + 1, 1 + 6 * ln + 2 * ln * ln);
+  lapack_int_t liwork = std::max<lapack_int_t>(iwork_opt, 3 + 5 * ln);
+  if (static_cast<lapack_int_t>(ws.work.size()) < lwork) ws.work.resize(lwork);
+  if (static_cast<lapack_int_t>(ws.iwork.size()) < liwork) ws.iwork.resize(liwork);
+
+  ssyevd_(&jobz, &uplo, &ln, A, &llda, w, ws.work.data(), &lwork, ws.iwork.data(), &liwork, &info);
+  if (info != 0) throw std::runtime_error("ssyevd('V') failed: info=" + std::to_string(info));
 }
 
 // Compute eigenvalues (ascending) and eigenvectors (overwriting A) of symmetric double matrix A (n x n col-major, lower).

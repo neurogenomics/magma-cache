@@ -40,6 +40,9 @@ struct GeneAnalysisConfig {
   int min_sample_size = 50;
 
   // Model options
+  enum class GeneModel { kMean, kTop1, kMulti };
+  GeneModel gene_model = GeneModel::kMean;
+  uint64_t seed = 12345ULL;
   bool genes_only = false;       // skip .genes.raw gene-gene correlations
   bool exact_imhof = false;      // high-accuracy panelled GK-61+CVZ Imhof mode
   double imhof_pval_cutoff = 1e-25;
@@ -140,8 +143,6 @@ inline size_t load_pval_into_cache(const GeneAnalysisConfig& cfg, const LdCacheR
     if (cp >= cend) return;
     auto& out = chunk_rows[cid];
     out.reserve((static_cast<size_t>(cend - cp) / 36) + 64);
-    std::vector<std::string_view> toks;
-    toks.reserve(header_toks.size() + 4);
     size_t lcnt = 0;
 
     constexpr double kPvalMin = 1e-50;
@@ -153,34 +154,55 @@ inline size_t load_pval_into_cache(const GeneAnalysisConfig& cfg, const LdCacheR
       const char* cur = cp;
       cp = nl ? (nl + 1) : cend;
 
-      toks.clear();
-      while (cur < le && static_cast<int>(toks.size()) <= max_col) {
+      // Zero-allocation inline column scan: extracts only idx_snp, idx_p, idx_n directly!
+      std::string_view tok_snp, tok_p, tok_n;
+      int col = 0;
+      int found_cols = 0;
+      int32_t uid = -2;  // -2 = not yet looked up
+      while (cur < le && col <= max_col) {
         while (cur < le && (*cur == ' ' || *cur == '\t' || *cur == '\r')) ++cur;
         if (cur >= le) break;
         const char* t0 = cur;
         while (cur < le && *cur != ' ' && *cur != '\t' && *cur != '\r') ++cur;
-        toks.emplace_back(t0, static_cast<size_t>(cur - t0));
+        std::string_view tok(t0, static_cast<size_t>(cur - t0));
+        if (col == idx_snp) {
+          tok_snp = tok;
+          uid = cache.find_snp(tok_snp);
+        } else if (col == idx_p) {
+          tok_p = tok;
+        } else if (col == idx_n) {
+          tok_n = tok;
+        }
+        ++col;
+        found_cols = col;
+        // Early skip for unmatched SNPs once past idx_snp AND line validity isn't affected!
+        // (Wait: still ensure >= max_col+1 tokens only if counting lines; keep exact lcnt!)
       }
-      if (static_cast<int>(toks.size()) <= max_col) continue;
+      if (found_cols <= max_col) continue;
       ++lcnt;
-
-      int32_t uid = cache.find_snp(toks[idx_snp]);
       if (uid < 0) continue;
 
-      std::string_view pstr = toks[idx_p];
       double pv = -2.0;
       int32_t nv_i = 0;
-      if (!(pstr == "NA" || pstr == "NaN" || pstr == ".")) {
+      if (!(tok_p == "NA" || tok_p == "NaN" || tok_p == ".")) {
         double tmp_p = -1.0;
-        if (parse_double_fast(pstr, tmp_p) && std::isfinite(tmp_p) && tmp_p >= 0.0 && tmp_p <= 1.0) {
+        if (parse_double_fast(tok_p, tmp_p) && std::isfinite(tmp_p) && tmp_p >= 0.0 && tmp_p <= 1.0) {
           if (tmp_p < kPvalMin) tmp_p = kPvalMin;
           else if (tmp_p > kPvalMax) tmp_p = kPvalMax;
           if (use_ncol) {
-            double nv = 0.0;
-            if (parse_double_fast(toks[idx_n], nv) && std::isfinite(nv) &&
-                static_cast<int>(std::llround(nv)) >= cfg.min_sample_size) {
-              pv = tmp_p;
-              nv_i = static_cast<int32_t>(std::llround(nv));
+            uint64_t ni_fast = 0;
+            if (parse_u64(tok_n, ni_fast)) {
+              if (static_cast<int>(ni_fast) >= cfg.min_sample_size) {
+                pv = tmp_p;
+                nv_i = static_cast<int32_t>(ni_fast);
+              }
+            } else {
+              double nv = 0.0;
+              if (parse_double_fast(tok_n, nv) && std::isfinite(nv) &&
+                  static_cast<int>(std::llround(nv)) >= cfg.min_sample_size) {
+                pv = tmp_p;
+                nv_i = static_cast<int32_t>(std::llround(nv));
+              }
             }
           } else {
             pv = tmp_p;
@@ -239,6 +261,8 @@ struct GeneResult {
   int nsamp = 0;
   double mean_mac = 0.0;
   double pval = -1.0;
+  double pval_mean = -1.0;
+  double pval_top1 = -1.0;
   double zstat = 0.0;
 
   // Kept only for partial-overlap genes (needed for gene-gene correlations)
@@ -250,6 +274,556 @@ struct GeneResult {
   // Gene-gene correlation row (with earlier valid genes in sliding 5Mb window)
   std::vector<double> corr_row;
 };
+
+// Fast deterministic per-gene xoshiro256++ PRNG for thread-independent MVN top,1 / multi simulation
+struct Xoshiro256pp {
+  uint64_t s[4];
+  explicit Xoshiro256pp(uint64_t seed) {
+    uint64_t x = seed;
+    for (int i = 0; i < 4; ++i) {
+      x = splitmix64(x + 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(i + 1));
+      s[i] = x;
+    }
+  }
+  static inline uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+  inline uint64_t next() {
+    uint64_t res = rotl(s[0] + s[3], 23) + s[0];
+    uint64_t t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rotl(s[3], 45);
+    return res;
+  }
+};
+
+// Compute orthonormal left singular basis U (n_indiv x out_k, col-major) capturing >= var_pct
+// of total variance of normalized genotype matrix X (n_indiv x p, col-major, ||col||^2 = n_indiv - 1).
+inline void compute_gene_pc_basis(int n_indiv, const float* X, int p, double var_pct,
+                                  blas::FloatEigenWorkspace& eig_ws,
+                                  std::vector<float>& out_U, int& out_k) {
+  out_U.clear();
+  out_k = 0;
+  if (p <= 0 || n_indiv <= 1) return;
+  if (p == 1) {
+    out_U.resize(static_cast<size_t>(n_indiv));
+    double nrm2 = 0.0;
+    for (int i = 0; i < n_indiv; ++i) nrm2 += static_cast<double>(X[i]) * static_cast<double>(X[i]);
+    float inv = (nrm2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(nrm2)) : 0.0f;
+    for (int i = 0; i < n_indiv; ++i) out_U[i] = X[i] * inv;
+    out_k = 1;
+    return;
+  }
+
+  const float inv_nm1 = 1.0f / static_cast<float>(n_indiv - 1);
+  if (p <= n_indiv) {
+    std::vector<float> R(static_cast<size_t>(p) * static_cast<size_t>(p));
+    blas::ssyrk_ata(n_indiv, p, X, n_indiv, R.data(), p);
+    for (float& v : R) v *= inv_nm1;
+    std::vector<float> w(p);
+    blas::sym_eigen_float(p, R.data(), p, w.data(), eig_ws);
+
+    double total = 0.0;
+    for (int i = 0; i < p; ++i) if (w[i] > 0.0f) total += static_cast<double>(w[i]);
+    if (total <= 0.0) {
+      out_U.assign(static_cast<size_t>(n_indiv), 0.0f);
+      out_k = 1;
+      return;
+    }
+    double min_ev = 1e-6 * total / static_cast<double>(p);
+    double csum = 0.0;
+    int k = 0;
+    for (int i = p - 1; i >= 0; --i) {
+      if (static_cast<double>(w[i]) <= min_ev) break;
+      csum += static_cast<double>(w[i]);
+      ++k;
+      if (csum >= var_pct * total) break;
+    }
+    if (k < 1) k = 1;
+
+    std::vector<float> V_sc(static_cast<size_t>(p) * static_cast<size_t>(k));
+    const double nm1 = static_cast<double>(n_indiv - 1);
+    for (int j = 0; j < k; ++j) {
+      int eig_idx = p - 1 - j;
+      float scale = (w[eig_idx] > 0.0f)
+                        ? static_cast<float>(1.0 / std::sqrt(static_cast<double>(w[eig_idx]) * nm1))
+                        : 0.0f;
+      const float* vcol = R.data() + static_cast<size_t>(eig_idx) * static_cast<size_t>(p);
+      float* dst = V_sc.data() + static_cast<size_t>(j) * static_cast<size_t>(p);
+      for (int i = 0; i < p; ++i) dst[i] = vcol[i] * scale;
+    }
+    out_U.resize(static_cast<size_t>(n_indiv) * static_cast<size_t>(k));
+    blas::sgemm_ab(n_indiv, k, p, 1.0f, X, n_indiv, V_sc.data(), p, out_U.data(), n_indiv);
+    out_k = k;
+  } else {
+    // p > n_indiv: eigendecompose N x N Gram S = X X^T / (N - 1) directly (O(N^3) independent of p!)
+    std::vector<float> S(static_cast<size_t>(n_indiv) * static_cast<size_t>(n_indiv), 0.0f);
+    blas::ssyrk_aat_accum(n_indiv, p, inv_nm1, X, n_indiv, 0.0f, S.data(), n_indiv);
+    std::vector<float> w(n_indiv);
+    blas::sym_eigen_float(n_indiv, S.data(), n_indiv, w.data(), eig_ws);
+
+    double total = 0.0;
+    for (int i = 0; i < n_indiv; ++i) if (w[i] > 0.0f) total += static_cast<double>(w[i]);
+    if (total <= 0.0) {
+      out_U.assign(static_cast<size_t>(n_indiv), 0.0f);
+      out_k = 1;
+      return;
+    }
+    double min_ev = 1e-6 * total / static_cast<double>(n_indiv);
+    double csum = 0.0;
+    int k = 0;
+    for (int i = n_indiv - 1; i >= 0; --i) {
+      if (static_cast<double>(w[i]) <= min_ev) break;
+      csum += static_cast<double>(w[i]);
+      ++k;
+      if (csum >= var_pct * total) break;
+    }
+    if (k < 1) k = 1;
+
+    out_U.resize(static_cast<size_t>(n_indiv) * static_cast<size_t>(k));
+    for (int j = 0; j < k; ++j) {
+      int eig_idx = n_indiv - 1 - j;
+      std::memcpy(out_U.data() + static_cast<size_t>(j) * static_cast<size_t>(n_indiv),
+                  S.data() + static_cast<size_t>(eig_idx) * static_cast<size_t>(n_indiv),
+                  static_cast<size_t>(n_indiv) * sizeof(float));
+    }
+    out_k = k;
+  }
+}
+
+inline void rank_pvals_and_neg2logp(const std::vector<float>& vals, bool descending,
+                                    std::vector<float>* out_p, std::vector<double>* out_lp) {
+  const size_t N = vals.size();
+  std::vector<uint32_t> ord(N);
+  for (size_t i = 0; i < N; ++i) ord[i] = static_cast<uint32_t>(i);
+  if (descending) {
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+      return (vals[a] != vals[b]) ? (vals[a] > vals[b]) : (a < b);
+    });
+  } else {
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+      return (vals[a] != vals[b]) ? (vals[a] < vals[b]) : (a < b);
+    });
+  }
+  const double invN = 1.0 / static_cast<double>(N);
+  if (out_p) out_p->resize(N);
+  if (out_lp) out_lp->resize(N);
+  for (size_t r = 0; r < N; ++r) {
+    double pv = (static_cast<double>(r) + 0.5) * invN;
+    if (out_p) (*out_p)[ord[r]] = static_cast<float>(pv);
+    if (out_lp) (*out_lp)[ord[r]] = -2.0 * std::log(pv);
+  }
+}
+
+inline double pearson_corr_clamped(const std::vector<double>& a, const std::vector<double>& b) {
+  const size_t N = a.size();
+  if (N < 4 || b.size() != N) return 0.0;
+  double ma = 0.0, mb = 0.0;
+  for (size_t i = 0; i < N; ++i) { ma += a[i]; mb += b[i]; }
+  ma /= static_cast<double>(N);
+  mb /= static_cast<double>(N);
+  double num = 0.0, da = 0.0, db = 0.0;
+  for (size_t i = 0; i < N; ++i) {
+    double xa = a[i] - ma, xb = b[i] - mb;
+    num += xa * xb;
+    da += xa * xa;
+    db += xb * xb;
+  }
+  double rho = (da > 0.0 && db > 0.0) ? (num / std::sqrt(da * db)) : 0.0;
+  if (rho < 0.0) rho = 0.0;
+  else if (rho > 0.99) rho = 0.99;
+  return rho;
+}
+
+// Clean-room rank-compressed batched BLAS-3 MVN adaptive simulation for snp-wise=top,1
+// (and joint mean-top1 Brown correlation for snp-wise=multi).
+// Uses the same 250-SNP block partition as snp-wise=mean, exact Sidak upper bound clamping,
+// block-scaled 97.5%-variance PCA NPARAM, and monotonic max_i(Z_i^2) >= chi2_df1_isf(p_min).
+inline void compute_top1_and_multi_corr(int n_indiv, const uint32_t* active_uids, int p_obs,
+                                        int block_sz, const std::vector<double>& snp_pval,
+                                        const LdCacheReader& cache, bool need_mean_corr,
+                                        uint64_t gene_seed,
+                                        blas::FloatEigenWorkspace& eig_ws,
+                                        std::vector<float>& X_buf, std::vector<float>& G_buf,
+                                        std::vector<float>& Z_buf,
+                                        double& out_p_top1, double& out_rho, int& out_meff_nparam) {
+  double p_min_all = 1.0;
+  for (int k = 0; k < p_obs; ++k) {
+    double pv = snp_pval[active_uids[k]];
+    if (pv < p_min_all) p_min_all = pv;
+  }
+  if (p_obs <= 1) {
+    out_p_top1 = stats::clamp_pval(p_min_all);
+    out_rho = 0.99;
+    out_meff_nparam = 1;
+    return;
+  }
+
+  const double p_sidak_all = -std::expm1(static_cast<double>(p_obs) * std::log1p(-p_min_all));
+  const SnpQcStats* qc_all = cache.snp_qc_stats();
+
+  // Decode normalized X (n_indiv x p_obs, col-major) directly from mmap'd 2-bit packed .bed!
+  X_buf.resize(static_cast<size_t>(n_indiv) * static_cast<size_t>(p_obs));
+  for (int k = 0; k < p_obs; ++k) {
+    uint32_t uid = active_uids[k];
+    float* col = X_buf.data() + static_cast<size_t>(k) * static_cast<size_t>(n_indiv);
+    const SnpQcStats& st = qc_all[uid];
+    decode_normalized_snp(cache.snp_bed_row(uid), n_indiv, st, col);
+    if (st.n_miss > 0) {
+      float sc = std::sqrt(st.rescale);
+      for (int i = 0; i < n_indiv; ++i) col[i] *= sc;
+    }
+  }
+
+  constexpr int kBatch = 1024;
+  constexpr int kInitDraws = 4096;
+  constexpr int kMaxDraws = 262144;
+  constexpr int kHitStop = 25;
+  constexpr double kVarPct = 0.975;
+  constexpr double kInv53 = 1.0 / 9007199254740992.0;
+  const float inv_nm1 = 1.0f / static_cast<float>(n_indiv - 1);
+  const float inv_sqrt_nm1 = static_cast<float>(1.0 / std::sqrt(static_cast<double>(n_indiv - 1)));
+
+  auto fill_normal = [&](float* gp, size_t n_g, float scale, Xoshiro256pp& rng) {
+    size_t idx = 0;
+    while (idx < n_g) {
+      double u1 = (static_cast<double>(rng.next() >> 11) + 0.5) * kInv53;
+      double u2 = static_cast<double>(rng.next() >> 11) * kInv53;
+      double r = std::sqrt(-2.0 * std::log(u1)) * static_cast<double>(scale);
+      double ang = 2.0 * stats::kPi * u2;
+      gp[idx++] = static_cast<float>(r * std::cos(ang));
+      if (idx < n_g) gp[idx++] = static_cast<float>(r * std::sin(ang));
+    }
+  };
+
+  auto estimate_meff_from_maxz2 = [](const std::vector<float>& mx_vec, int p_dim) -> double {
+    double sum_log1mp = 0.0;
+    for (float mx : mx_vec) {
+      double pm = stats::chi2_sf(1.0, static_cast<double>(mx));
+      if (pm > 1.0 - 1e-12) pm = 1.0 - 1e-12;
+      sum_log1mp += std::log1p(-pm);
+    }
+    double meff = (sum_log1mp < -1e-12) ? (-static_cast<double>(mx_vec.size()) / sum_log1mp) : 1.0;
+    if (meff < 1.0) meff = 1.0;
+    if (meff > static_cast<double>(p_dim)) meff = static_cast<double>(p_dim);
+    return meff;
+  };
+
+  auto build_block_spectral = [&](const float* Xb, int bsz,
+                                  int& out_k975, std::vector<float>& out_LT, int& out_r,
+                                  std::vector<float>* out_Ub) {
+    if (bsz == 1) {
+      out_k975 = 1;
+      out_r = 1;
+      out_LT.assign(1, 1.0f);
+      if (out_Ub) {
+        out_Ub->resize(static_cast<size_t>(n_indiv));
+        double nrm2 = 0.0;
+        for (int i = 0; i < n_indiv; ++i) nrm2 += static_cast<double>(Xb[i]) * static_cast<double>(Xb[i]);
+        float inv = (nrm2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(nrm2)) : 0.0f;
+        for (int i = 0; i < n_indiv; ++i) (*out_Ub)[i] = Xb[i] * inv;
+      }
+      return;
+    }
+    std::vector<float> R(static_cast<size_t>(bsz) * static_cast<size_t>(bsz));
+    blas::ssyrk_ata(n_indiv, bsz, Xb, n_indiv, R.data(), bsz);
+    for (float& v : R) v *= inv_nm1;
+    std::vector<float> w(bsz);
+    blas::sym_eigen_float(bsz, R.data(), bsz, w.data(), eig_ws);
+
+    double total = 0.0;
+    for (int i = 0; i < bsz; ++i) if (w[i] > 0.0f) total += static_cast<double>(w[i]);
+    double min_ev_k = 1e-6 * total / static_cast<double>(bsz);
+    double csum = 0.0;
+    int k975 = 0;
+    for (int i = bsz - 1; i >= 0; --i) {
+      if (static_cast<double>(w[i]) <= min_ev_k) break;
+      csum += static_cast<double>(w[i]);
+      ++k975;
+      if (csum >= kVarPct * total) break;
+    }
+    out_k975 = std::max(1, std::min(bsz, k975));
+
+    double cutoff = 1e-4 * total / static_cast<double>(bsz);
+    int r = 0;
+    for (int i = 0; i < bsz; ++i) if (static_cast<double>(w[i]) > cutoff) ++r;
+    if (r < 1) r = 1;
+    out_r = r;
+    out_LT.resize(static_cast<size_t>(r) * static_cast<size_t>(bsz));
+    int row_r = 0;
+    for (int j = 0; j < bsz; ++j) {
+      if (static_cast<double>(w[j]) <= cutoff && !(r == 1 && j == bsz - 1)) continue;
+      float sw = (w[j] > 0.0f) ? std::sqrt(w[j]) : 0.0f;
+      const float* ucol = R.data() + static_cast<size_t>(j) * static_cast<size_t>(bsz);
+      for (int i = 0; i < bsz; ++i) {
+        out_LT[static_cast<size_t>(i) * static_cast<size_t>(r) + row_r] = ucol[i] * sw;
+      }
+      ++row_r;
+      if (row_r == r) break;
+    }
+
+    if (out_Ub) {
+      std::vector<float> V_sc(static_cast<size_t>(bsz) * static_cast<size_t>(out_k975));
+      const double nm1 = static_cast<double>(n_indiv - 1);
+      for (int j = 0; j < out_k975; ++j) {
+        int eig_idx = bsz - 1 - j;
+        float sc = (w[eig_idx] > 0.0f)
+                       ? static_cast<float>(1.0 / std::sqrt(static_cast<double>(w[eig_idx]) * nm1))
+                       : 0.0f;
+        const float* vcol = R.data() + static_cast<size_t>(eig_idx) * static_cast<size_t>(bsz);
+        float* dst = V_sc.data() + static_cast<size_t>(j) * static_cast<size_t>(bsz);
+        for (int i = 0; i < bsz; ++i) dst[i] = vcol[i] * sc;
+      }
+      out_Ub->resize(static_cast<size_t>(n_indiv) * static_cast<size_t>(out_k975));
+      blas::sgemm_ab(n_indiv, out_k975, bsz, 1.0f, Xb, n_indiv, V_sc.data(), bsz, out_Ub->data(), n_indiv);
+    }
+  };
+
+  auto blocks = partition_gene_blocks(p_obs, block_sz);
+  const int nb = static_cast<int>(blocks.size());
+  Xoshiro256pp rng(gene_seed);
+
+  // =========================================================================
+  // CASE 1: Single block (p_obs <= block_sz) -> direct rank-compressed MVN
+  // =========================================================================
+  if (nb == 1) {
+    int k975 = 1, r_dim = 1;
+    std::vector<float> L_T;
+    build_block_spectral(X_buf.data(), p_obs, k975, L_T, r_dim, nullptr);
+    out_meff_nparam = k975;
+
+    const float* mat_ptr = (r_dim < n_indiv) ? L_T.data() : X_buf.data();
+    const int K_dim = (r_dim < n_indiv) ? r_dim : n_indiv;
+    const float g_scale = (r_dim < n_indiv) ? 1.0f : inv_sqrt_nm1;
+    const float obs_z2 = static_cast<float>(stats::chi2_df1_isf(p_min_all));
+
+    Z_buf.resize(static_cast<size_t>(p_obs) * kBatch);
+    std::vector<float> init_max_z2, init_sum_z2;
+    init_max_z2.reserve(kInitDraws);
+    if (need_mean_corr) init_sum_z2.reserve(kInitDraws);
+
+    int done = 0, hits = 0;
+    while (done < kMaxDraws) {
+      const size_t n_g = static_cast<size_t>(K_dim) * kBatch;
+      G_buf.resize(n_g);
+      fill_normal(G_buf.data(), n_g, g_scale, rng);
+      blas::sgemm_atb(p_obs, kBatch, K_dim, mat_ptr, K_dim, G_buf.data(), K_dim, Z_buf.data(), p_obs);
+
+      bool record_init = (done < kInitDraws);
+      int batch_hits = 0;
+      for (int b = 0; b < kBatch; ++b) {
+        const float* zcol = Z_buf.data() + static_cast<size_t>(b) * static_cast<size_t>(p_obs);
+        float mx = 0.0f;
+        if (record_init && need_mean_corr) {
+          float sm = 0.0f;
+          for (int i = 0; i < p_obs; ++i) {
+            float v2 = zcol[i] * zcol[i];
+            sm += v2;
+            if (v2 > mx) mx = v2;
+          }
+          init_sum_z2.push_back(sm);
+          init_max_z2.push_back(mx);
+        } else {
+          for (int i = 0; i < p_obs; ++i) {
+            float v2 = zcol[i] * zcol[i];
+            if (v2 > mx) mx = v2;
+          }
+          if (record_init) init_max_z2.push_back(mx);
+        }
+        if (mx >= obs_z2) ++batch_hits;
+      }
+      hits += batch_hits;
+      done += kBatch;
+      if (done >= kInitDraws && hits >= kHitStop) break;
+      if (done >= 8192 && hits == 0 && p_min_all < 1e-6) break;
+    }
+
+    double p_t = 1.0;
+    if (hits >= 10) {
+      p_t = (static_cast<double>(hits) + 0.5) / (static_cast<double>(done) + 1.0);
+    } else {
+      double m_eff = estimate_meff_from_maxz2(init_max_z2, p_obs);
+      p_t = -std::expm1(m_eff * std::log1p(-p_min_all));
+      if (!std::isfinite(p_t) || p_t <= 0.0) p_t = m_eff * p_min_all;
+    }
+    if (p_t > p_sidak_all) p_t = p_sidak_all;
+    out_p_top1 = stats::clamp_pval(p_t);
+
+    out_rho = 0.0;
+    if (need_mean_corr && init_sum_z2.size() == init_max_z2.size() && init_sum_z2.size() >= 64) {
+      std::vector<double> lp_m, lp_t;
+      rank_pvals_and_neg2logp(init_sum_z2, true, nullptr, &lp_m);
+      rank_pvals_and_neg2logp(init_max_z2, true, nullptr, &lp_t);
+      out_rho = pearson_corr_clamped(lp_m, lp_t);
+    }
+    return;
+  }
+
+  // =========================================================================
+  // CASE 2: Multi-block (p_obs > block_sz) -> shared-G per-block min-P
+  //         + exact cross-block PC-subspace NPARAM scaling
+  // =========================================================================
+  std::vector<int> blk_k(nb, 1), blk_r(nb, 1);
+  std::vector<std::vector<float>> blk_LT(nb), blk_U(nb);
+  int sum_k = 0, max_k = 0;
+  for (int b = 0; b < nb; ++b) {
+    const float* Xb = X_buf.data() + static_cast<size_t>(blocks[b].first) * static_cast<size_t>(n_indiv);
+    build_block_spectral(Xb, blocks[b].second, blk_k[b], blk_LT[b], blk_r[b], &blk_U[b]);
+    sum_k += blk_k[b];
+    if (blk_k[b] > max_k) max_k = blk_k[b];
+  }
+
+  double sum_corr = static_cast<double>(nb);
+  std::vector<float> C_blk;
+  for (int b1 = 0; b1 < nb; ++b1) {
+    for (int b2 = b1 + 1; b2 < nb; ++b2) {
+      int k1 = blk_k[b1], k2 = blk_k[b2];
+      C_blk.resize(static_cast<size_t>(k1) * static_cast<size_t>(k2));
+      blas::sgemm_atb(k1, k2, n_indiv, blk_U[b1].data(), n_indiv, blk_U[b2].data(), n_indiv, C_blk.data(), k1);
+      double ssq = 0.0;
+      for (float v : C_blk) ssq += static_cast<double>(v) * static_cast<double>(v);
+      double r12 = ssq / std::sqrt(static_cast<double>(k1) * static_cast<double>(k2));
+      if (r12 < 0.0) r12 = 0.0;
+      else if (r12 > 1.0) r12 = 1.0;
+      sum_corr += 2.0 * r12;
+    }
+  }
+  double scale_np = static_cast<double>(nb) / sum_corr;
+  out_meff_nparam = std::max(max_k, static_cast<int>(std::ceil(static_cast<double>(sum_k) * scale_np)));
+
+  // Run kInitDraws shared null draws across all blocks simultaneously via BLAS-3 sgemm
+  std::vector<std::vector<float>> b_max_z2(nb), b_sum_z2(nb);
+  for (int b = 0; b < nb; ++b) {
+    b_max_z2[b].reserve(kInitDraws);
+    if (need_mean_corr) b_sum_z2[b].reserve(kInitDraws);
+  }
+  Z_buf.resize(static_cast<size_t>(p_obs) * kBatch);
+  G_buf.resize(static_cast<size_t>(n_indiv) * kBatch);
+  for (int done = 0; done < kInitDraws; done += kBatch) {
+    fill_normal(G_buf.data(), G_buf.size(), inv_sqrt_nm1, rng);
+    blas::sgemm_atb(p_obs, kBatch, n_indiv, X_buf.data(), n_indiv, G_buf.data(), n_indiv, Z_buf.data(), p_obs);
+    for (int d = 0; d < kBatch; ++d) {
+      const float* zcol = Z_buf.data() + static_cast<size_t>(d) * static_cast<size_t>(p_obs);
+      for (int b = 0; b < nb; ++b) {
+        int boff = blocks[b].first;
+        int bsz = blocks[b].second;
+        float mx = 0.0f;
+        if (need_mean_corr) {
+          float sm = 0.0f;
+          for (int i = 0; i < bsz; ++i) {
+            float v2 = zcol[boff + i] * zcol[boff + i];
+            sm += v2;
+            if (v2 > mx) mx = v2;
+          }
+          b_sum_z2[b].push_back(sm);
+        } else {
+          for (int i = 0; i < bsz; ++i) {
+            float v2 = zcol[boff + i] * zcol[boff + i];
+            if (v2 > mx) mx = v2;
+          }
+        }
+        b_max_z2[b].push_back(mx);
+      }
+    }
+  }
+
+  // Compute per-block top,1 p-value (with adaptive rank-compressed tail refinement if hits_b < kHitStop)
+  std::vector<double> b_pobs(nb, 1.0);
+  std::vector<std::vector<float>> b_pdraw(nb);
+  std::vector<double> lp_m_sum(kInitDraws, 0.0);
+
+  for (int b = 0; b < nb; ++b) {
+    int boff = blocks[b].first;
+    int bsz = blocks[b].second;
+    double pm_b = 1.0;
+    for (int i = 0; i < bsz; ++i) {
+      double pv = snp_pval[active_uids[boff + i]];
+      if (pv < pm_b) pm_b = pv;
+    }
+    float oz_b = static_cast<float>(stats::chi2_df1_isf(pm_b));
+    int hits_b = 0;
+    for (float mx : b_max_z2[b]) if (mx >= oz_b) ++hits_b;
+    int done_b = kInitDraws;
+
+    if (hits_b < kHitStop) {
+      int r_b = blk_r[b];
+      const float* Xb = X_buf.data() + static_cast<size_t>(boff) * static_cast<size_t>(n_indiv);
+      const float* mat_b = (r_b < n_indiv) ? blk_LT[b].data() : Xb;
+      int K_b = (r_b < n_indiv) ? r_b : n_indiv;
+      float sc_b = (r_b < n_indiv) ? 1.0f : inv_sqrt_nm1;
+      Z_buf.resize(static_cast<size_t>(bsz) * kBatch);
+      G_buf.resize(static_cast<size_t>(K_b) * kBatch);
+      while (done_b < kMaxDraws && hits_b < kHitStop) {
+        if (done_b >= 8192 && hits_b == 0 && pm_b < 1e-6) break;
+        fill_normal(G_buf.data(), G_buf.size(), sc_b, rng);
+        blas::sgemm_atb(bsz, kBatch, K_b, mat_b, K_b, G_buf.data(), K_b, Z_buf.data(), bsz);
+        for (int d = 0; d < kBatch; ++d) {
+          const float* zc = Z_buf.data() + static_cast<size_t>(d) * static_cast<size_t>(bsz);
+          float mx = 0.0f;
+          for (int i = 0; i < bsz; ++i) {
+            float v2 = zc[i] * zc[i];
+            if (v2 > mx) mx = v2;
+          }
+          if (mx >= oz_b) ++hits_b;
+        }
+        done_b += kBatch;
+      }
+    }
+
+    double pb = 1.0;
+    if (hits_b >= 10) {
+      pb = (static_cast<double>(hits_b) + 0.5) / (static_cast<double>(done_b) + 1.0);
+    } else {
+      double meff_b = estimate_meff_from_maxz2(b_max_z2[b], bsz);
+      pb = -std::expm1(meff_b * std::log1p(-pm_b));
+      if (!std::isfinite(pb) || pb <= 0.0) pb = meff_b * pm_b;
+    }
+    double p_sidak_b = -std::expm1(static_cast<double>(bsz) * std::log1p(-pm_b));
+    if (pb > p_sidak_b) pb = p_sidak_b;
+    b_pobs[b] = stats::clamp_pval(pb);
+
+    rank_pvals_and_neg2logp(b_max_z2[b], true, &b_pdraw[b], nullptr);
+    if (need_mean_corr) {
+      std::vector<double> lp_mb;
+      rank_pvals_and_neg2logp(b_sum_z2[b], true, nullptr, &lp_mb);
+      for (int d = 0; d < kInitDraws; ++d) lp_m_sum[d] += lp_mb[d];
+    }
+  }
+
+  double min_pobs = b_pobs[0];
+  for (int b = 1; b < nb; ++b) if (b_pobs[b] < min_pobs) min_pobs = b_pobs[b];
+
+  std::vector<float> min_pdraw(kInitDraws, 1.0f);
+  int hits_all = 0;
+  for (int d = 0; d < kInitDraws; ++d) {
+    float mp = b_pdraw[0][d];
+    for (int b = 1; b < nb; ++b) if (b_pdraw[b][d] < mp) mp = b_pdraw[b][d];
+    min_pdraw[d] = mp;
+    if (static_cast<double>(mp) <= min_pobs) ++hits_all;
+  }
+
+  double p_t = 1.0;
+  if (hits_all >= 10) {
+    p_t = (static_cast<double>(hits_all) + 0.5) / (static_cast<double>(kInitDraws) + 1.0);
+  } else {
+    double nb_eff = (static_cast<double>(nb) * static_cast<double>(nb)) / sum_corr;
+    if (nb_eff < 1.0) nb_eff = 1.0;
+    else if (nb_eff > static_cast<double>(nb)) nb_eff = static_cast<double>(nb);
+    p_t = -std::expm1(nb_eff * std::log1p(-min_pobs));
+    if (!std::isfinite(p_t) || p_t <= 0.0) p_t = nb_eff * min_pobs;
+  }
+  if (p_t > p_sidak_all) p_t = p_sidak_all;
+  out_p_top1 = stats::clamp_pval(p_t);
+
+  out_rho = 0.0;
+  if (need_mean_corr) {
+    std::vector<double> lp_t;
+    rank_pvals_and_neg2logp(min_pdraw, false, nullptr, &lp_t);
+    out_rho = pearson_corr_clamped(lp_m_sum, lp_t);
+  }
+}
 
 // Run warm cached SNP-wise Mean (Imhof) gene analysis + banded gene-gene correlations
 inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
@@ -320,10 +894,13 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
       std::vector<uint32_t> local_pos;  // indices in [0, p_ref) for partial overlap
       std::vector<uint32_t> active_uids;
       std::vector<double> block_pvals;
-      std::vector<float> R_blk, X_blk, Xa, Xb, C_buf;
+      std::vector<float> R_blk, X_blk, Xa, Xb, C_buf, top_X, top_G, top_Z;
       std::vector<const uint8_t*> bed_ptrs, ba_ptrs, bb_ptrs;
       std::vector<SnpQcStats> st_vec, st_a, st_b;
       std::vector<double> lam_buf;
+      const bool need_mean = (cfg.gene_model != GeneAnalysisConfig::GeneModel::kTop1);
+      const bool need_top1 = (cfg.gene_model != GeneAnalysisConfig::GeneModel::kMean);
+      const bool is_multi = (cfg.gene_model == GeneAnalysisConfig::GeneModel::kMulti);
 
       while (true) {
         uint64_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
@@ -392,28 +969,46 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
 
           const CachedBlock* cblocks = cache.gene_blocks(gi);
           const int nb = static_cast<int>(cg.n_blocks);
-          block_pvals.resize(nb);
-
-          for (int b = 0; b < nb; ++b) {
-            const CachedBlock& cb = cblocks[b];
-            double stat_b = 0.0;
-            for (uint32_t k = 0; k < cb.snp_count; ++k) {
-              uint32_t uid = ref_snps[cb.snp_local_offset + k];
-              stat_b += stats::chi2_df1_isf(snp_pval[uid]);
+          if (need_mean) {
+            block_pvals.resize(nb);
+            for (int b = 0; b < nb; ++b) {
+              const CachedBlock& cb = cblocks[b];
+              double stat_b = 0.0;
+              for (uint32_t k = 0; k < cb.snp_count; ++k) {
+                uint32_t uid = ref_snps[cb.snp_local_offset + k];
+                stat_b += stats::chi2_df1_isf(snp_pval[uid]);
+              }
+              if (cb.snp_count == 1) {
+                block_pvals[b] = stats::chi2_sf(1.0, stat_b);
+              } else {
+                block_pvals[b] = stats::imhof_pvalue(cache.block_eigenvalues(cb),
+                                                     static_cast<int>(cb.ncomp), stat_b,
+                                                     cfg.imhof_pval_cutoff, cfg.exact_imhof);
+              }
             }
-            if (cb.snp_count == 1) {
-              block_pvals[b] = stats::chi2_sf(1.0, stat_b);
-            } else {
-              block_pvals[b] = stats::imhof_pvalue(cache.block_eigenvalues(cb),
-                                                   static_cast<int>(cb.ncomp), stat_b,
-                                                   cfg.imhof_pval_cutoff, cfg.exact_imhof);
-            }
+            res.pval_mean = (nb == 1)
+                                ? block_pvals[0]
+                                : stats::brown_df2_aggregate(block_pvals.data(), cache.gene_block_corrs(gi), nb);
           }
 
-          if (nb == 1) {
-            res.pval = block_pvals[0];
+          if (need_top1) {
+            double p_top1 = 1.0, rho_mt = 0.0;
+            int meff_np = 1;
+            uint64_t gseed = cfg.seed ^ splitmix64(gi + 1ULL);
+            compute_top1_and_multi_corr(n_indiv, ref_snps, p_obs, block_sz, snp_pval, cache, is_multi, gseed,
+                                        eig_ws, top_X, top_G, top_Z, p_top1, rho_mt, meff_np);
+            res.pval_top1 = p_top1;
+            if (is_multi) {
+              double bp[2] = {res.pval_mean, res.pval_top1};
+              double bc[4] = {1.0, rho_mt, rho_mt, 1.0};
+              res.pval = stats::brown_df2_aggregate(bp, bc, 2);
+              res.nparam = std::max(1, (res.nparam + meff_np + 1) / 2);
+            } else {
+              res.pval = res.pval_top1;
+              res.nparam = meff_np;
+            }
           } else {
-            res.pval = stats::brown_df2_aggregate(block_pvals.data(), cache.gene_block_corrs(gi), nb);
+            res.pval = res.pval_mean;
           }
           res.zstat = stats::normal_isf(res.pval);
           res.valid = true;
@@ -492,8 +1087,10 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
             break;
           }
           res.active_block_sds[b] = std::sqrt(bvar);
-          block_pvals[b] = stats::imhof_pvalue(lam_buf.data(), static_cast<int>(lam_buf.size()),
-                                               stat_b, cfg.imhof_pval_cutoff, cfg.exact_imhof);
+          if (need_mean) {
+            block_pvals[b] = stats::imhof_pvalue(lam_buf.data(), static_cast<int>(lam_buf.size()),
+                                                 stat_b, cfg.imhof_pval_cutoff, cfg.exact_imhof);
+          }
         }
 
         if (!ok) continue;
@@ -501,7 +1098,7 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
         if (nb == 1) {
           res.nparam = blk_nparams[0];
           res.gene_sd = res.active_block_sds[0];
-          res.pval = block_pvals[0];
+          if (need_mean) res.pval_mean = block_pvals[0];
         } else {
           std::vector<double> bcor(static_cast<size_t>(nb) * nb, 0.0);
           double sum_corr = 0.0;
@@ -555,7 +1152,27 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
             if (blk_nparams[b] > max_np) max_np = blk_nparams[b];
           }
           res.nparam = std::max(max_np, static_cast<int>(std::ceil(static_cast<double>(sum_np) * scale)));
-          res.pval = stats::brown_df2_aggregate(block_pvals.data(), bcor.data(), nb);
+          if (need_mean) res.pval_mean = stats::brown_df2_aggregate(block_pvals.data(), bcor.data(), nb);
+        }
+
+        if (need_top1) {
+          double p_top1 = 1.0, rho_mt = 0.0;
+          int meff_np = 1;
+          uint64_t gseed = cfg.seed ^ splitmix64(gi + 1ULL);
+          compute_top1_and_multi_corr(n_indiv, active_uids.data(), p_obs, block_sz, snp_pval, cache, is_multi, gseed,
+                                      eig_ws, top_X, top_G, top_Z, p_top1, rho_mt, meff_np);
+          res.pval_top1 = p_top1;
+          if (is_multi) {
+            double bp[2] = {res.pval_mean, res.pval_top1};
+            double bc[4] = {1.0, rho_mt, rho_mt, 1.0};
+            res.pval = stats::brown_df2_aggregate(bp, bc, 2);
+            res.nparam = std::max(1, (res.nparam + meff_np + 1) / 2);
+          } else {
+            res.pval = res.pval_top1;
+            res.nparam = meff_np;
+          }
+        } else {
+          res.pval = res.pval_mean;
         }
 
         res.zstat = stats::normal_isf(res.pval);
@@ -600,17 +1217,27 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
       win.push_back(vi);
     }
 
-    // Identify which valid genes actually participate in any non-cached (partial-overlap) pair
+    const bool need_mean_corr_s2 = (cfg.gene_model != GeneAnalysisConfig::GeneModel::kTop1);
+    const bool need_top1_corr_s2 = (cfg.gene_model != GeneAnalysisConfig::GeneModel::kMean);
+
+    // Identify which valid genes actually participate in any non-cached (partial-overlap) pair for r_mean
     std::vector<uint8_t> need_decode(n_valid, 0);
-    for (size_t vi = 0; vi < n_valid; ++vi) {
-      size_t w0 = window_start[vi];
-      if (w0 >= vi) continue;
-      bool full_i = results[valid_genes[vi]].full_overlap;
-      for (size_t vj = w0; vj < vi; ++vj) {
-        if (!full_i || !results[valid_genes[vj]].full_overlap) {
-          need_decode[vi] = 1;
-          need_decode[vj] = 1;
+    if (need_mean_corr_s2) {
+      for (size_t vi = 0; vi < n_valid; ++vi) {
+        size_t w0 = window_start[vi];
+        if (w0 >= vi) continue;
+        bool full_i = results[valid_genes[vi]].full_overlap;
+        for (size_t vj = w0; vj < vi; ++vj) {
+          if (!full_i || !results[valid_genes[vj]].full_overlap) {
+            need_decode[vi] = 1;
+            need_decode[vj] = 1;
+          }
         }
+      }
+    } else {
+      for (size_t vi = 0; vi < n_valid; ++vi) {
+        size_t w0 = window_start[vi];
+        if (w0 < vi) results[valid_genes[vi]].corr_row.assign(vi - w0, 0.0);
       }
     }
 
@@ -644,6 +1271,7 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
       while (chr_v1 < n_valid && cache.gene(valid_genes[chr_v1]).chr == cur_chr) ++chr_v1;
       const size_t chr_nv = chr_v1 - chr_v0;
 
+      if (need_mean_corr_s2) {
       std::vector<SubGeneMeta> gmeta(chr_nv);
       std::vector<size_t> gene_col_start(chr_nv, 0);
       std::vector<size_t> gene_col_end(chr_nv, 0);
@@ -1145,6 +1773,249 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
           for (auto& th : pool) th.join();
         }
       }
+      }  // if (need_mean_corr_s2)
+
+      // Top-1 / Multi PC-subspace gene-gene correlations:
+      //   r_top1(i, j) = ||U_i^T U_j||_F^2 / sqrt(k_i * k_j)  (97.5% variance PCs)
+      //   r_multi(i, j) = 0.5 * (r_mean(i, j) + r_top1(i, j))
+      // Packed symmetric Gram M_i = (1/sqrt(k_i)) * U_i * U_i^T gives deterministic O(N^2) BLAS-3 sgemm!
+      if (need_top1_corr_s2 && chr_nv >= 2) {
+        const bool is_multi_s2 = (cfg.gene_model == GeneAnalysisConfig::GeneModel::kMulti);
+        std::vector<uint8_t> need_pc(chr_nv, 0);
+        bool any_pairs = false;
+        for (size_t lvi = 0; lvi < chr_nv; ++lvi) {
+          size_t lw0 = window_start[chr_v0 + lvi] - chr_v0;
+          if (lw0 < lvi) {
+            any_pairs = true;
+            need_pc[lvi] = 1;
+            for (size_t lvj = lw0; lvj < lvi; ++lvj) need_pc[lvj] = 1;
+          }
+        }
+        if (any_pairs) {
+          constexpr double kTopCorrVarPct = 0.975;
+          constexpr float kSqrt2f = 1.4142135623730950488f;
+
+          auto decode_gene_X = [&](size_t lvi, std::vector<float>& X_out) -> int {
+            uint32_t gi_idx = valid_genes[chr_v0 + lvi];
+            const GeneResult& r = results[gi_idx];
+            const uint32_t* snps = r.full_overlap ? cache.gene_snps(gi_idx) : r.active_snps.data();
+            const int p_obs = r.nsnps;
+            X_out.resize(static_cast<size_t>(n_indiv) * static_cast<size_t>(p_obs));
+            for (int k = 0; k < p_obs; ++k) {
+              uint32_t uid = snps[k];
+              float* col = X_out.data() + static_cast<size_t>(k) * static_cast<size_t>(n_indiv);
+              const SnpQcStats& st = qc_all[uid];
+              decode_normalized_snp(cache.snp_bed_row(uid), n_indiv, st, col);
+              if (st.n_miss > 0) {
+                float sc = std::sqrt(st.rescale);
+                for (int i = 0; i < n_indiv; ++i) col[i] *= sc;
+              }
+            }
+            return p_obs;
+          };
+
+          if (n_indiv <= 1024) {
+            const size_t gram_len = (static_cast<size_t>(n_indiv) * static_cast<size_t>(n_indiv + 1)) / 2;
+            std::vector<std::vector<float>> g_top_store(chr_nv);
+            constexpr size_t kStripe = 256;
+            constexpr size_t kTileI = 16;
+            constexpr size_t kGramChunk = 16384;
+
+            for (size_t s0 = 0; s0 < chr_nv; s0 += kStripe) {
+              size_t s1 = std::min(s0 + kStripe, chr_nv);
+              size_t w_min = s1;
+              bool any_s = false;
+              for (size_t lvi = s0; lvi < s1; ++lvi) {
+                size_t lw0 = window_start[chr_v0 + lvi] - chr_v0;
+                if (lw0 < lvi) {
+                  if (lw0 < w_min) w_min = lw0;
+                  any_s = true;
+                }
+              }
+              if (!any_s) continue;
+
+              // Evict packed Gram vectors behind sliding window
+              for (size_t j = 0; j < w_min; ++j) {
+                if (!g_top_store[j].empty()) std::vector<float>().swap(g_top_store[j]);
+              }
+
+              std::vector<size_t> to_comp;
+              to_comp.reserve(s1 - w_min);
+              for (size_t j = w_min; j < s1; ++j) {
+                if (need_pc[j] && g_top_store[j].empty()) to_comp.push_back(j);
+              }
+              if (!to_comp.empty()) {
+                for (size_t j : to_comp) g_top_store[j].resize(gram_len);
+                std::atomic<size_t> next_k{0};
+                auto pc_worker = [&]() {
+                  blas::FloatEigenWorkspace eig_ws;
+                  std::vector<float> X_g, U_g;
+                  std::vector<float> M_buf(static_cast<size_t>(n_indiv) * static_cast<size_t>(n_indiv));
+                  while (true) {
+                    size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+                    if (k >= to_comp.size()) break;
+                    size_t j = to_comp[k];
+                    int p_obs = decode_gene_X(j, X_g);
+                    int k_pc = 0;
+                    compute_gene_pc_basis(n_indiv, X_g.data(), p_obs, kTopCorrVarPct, eig_ws, U_g, k_pc);
+                    float alpha = (k_pc > 0) ? static_cast<float>(1.0 / std::sqrt(static_cast<double>(k_pc))) : 0.0f;
+                    blas::ssyrk_aat_accum(n_indiv, k_pc, alpha, U_g.data(), n_indiv, 0.0f, M_buf.data(), n_indiv);
+                    float* dst = g_top_store[j].data();
+                    size_t pos = 0;
+                    for (int c = 0; c < n_indiv; ++c) {
+                      const float* col = M_buf.data() + static_cast<size_t>(c) * static_cast<size_t>(n_indiv);
+                      dst[pos++] = col[c];
+                      for (int r = c + 1; r < n_indiv; ++r) dst[pos++] = col[r] * kSqrt2f;
+                    }
+                  }
+                };
+                std::vector<std::thread> pool;
+                int nt = std::min<int>(nthreads, static_cast<int>(to_comp.size()));
+                for (int t = 0; t < nt; ++t) pool.emplace_back(pc_worker);
+                for (auto& th : pool) th.join();
+              }
+
+              std::vector<int> win_col(s1 - w_min, -1);
+              size_t n_win = 0;
+              for (size_t j = w_min; j < s1; ++j) {
+                if (!g_top_store[j].empty()) win_col[j - w_min] = static_cast<int>(n_win++);
+              }
+              if (n_win == 0) continue;
+              std::vector<float> G_win(gram_len * n_win);
+              for (size_t j = w_min; j < s1; ++j) {
+                int wc = win_col[j - w_min];
+                if (wc >= 0) {
+                  std::memcpy(G_win.data() + static_cast<size_t>(wc) * gram_len,
+                              g_top_store[j].data(), gram_len * sizeof(float));
+                }
+              }
+
+              std::vector<size_t> targets;
+              targets.reserve(s1 - s0);
+              for (size_t lvi = s0; lvi < s1; ++lvi) {
+                if (window_start[chr_v0 + lvi] - chr_v0 < lvi) targets.push_back(lvi);
+              }
+              const size_t n_tiles = (targets.size() + kTileI - 1) / kTileI;
+              std::atomic<size_t> next_ti{0};
+              auto dot_worker = [&]() {
+                std::vector<float> G_tile(gram_len * kTileI);
+                std::vector<float> Dots;
+                std::vector<double> Dots_f64;
+                while (true) {
+                  size_t ti = next_ti.fetch_add(1, std::memory_order_relaxed);
+                  if (ti >= n_tiles) break;
+                  size_t t0 = ti * kTileI;
+                  size_t t1 = std::min(t0 + kTileI, targets.size());
+                  int b_cnt = static_cast<int>(t1 - t0);
+
+                  int batch_c0 = static_cast<int>(n_win), batch_c1 = 0;
+                  for (int bi = 0; bi < b_cnt; ++bi) {
+                    size_t lvi = targets[t0 + bi];
+                    size_t lw0 = window_start[chr_v0 + lvi] - chr_v0;
+                    for (size_t lvj = lw0; lvj < lvi; ++lvj) {
+                      int wc = win_col[lvj - w_min];
+                      if (wc >= 0) {
+                        if (wc < batch_c0) batch_c0 = wc;
+                        if (wc + 1 > batch_c1) batch_c1 = wc + 1;
+                      }
+                    }
+                    std::memcpy(G_tile.data() + static_cast<size_t>(bi) * gram_len,
+                                g_top_store[lvi].data(), gram_len * sizeof(float));
+                  }
+                  if (batch_c0 >= batch_c1) continue;
+                  int W_g = batch_c1 - batch_c0;
+                  const size_t n_d = static_cast<size_t>(W_g) * static_cast<size_t>(b_cnt);
+                  Dots.resize(n_d);
+                  Dots_f64.assign(n_d, 0.0);
+                  const float* G_win_base = G_win.data() + static_cast<size_t>(batch_c0) * gram_len;
+                  for (size_t k0 = 0; k0 < gram_len; k0 += kGramChunk) {
+                    int klen = static_cast<int>(std::min(kGramChunk, gram_len - k0));
+                    blas::sgemm_atb(W_g, b_cnt, klen,
+                                    G_win_base + k0, static_cast<int>(gram_len),
+                                    G_tile.data() + k0, static_cast<int>(gram_len),
+                                    Dots.data(), W_g);
+                    for (size_t d = 0; d < n_d; ++d) Dots_f64[d] += static_cast<double>(Dots[d]);
+                  }
+
+                  for (int bi = 0; bi < b_cnt; ++bi) {
+                    size_t lvi = targets[t0 + bi];
+                    size_t lw0 = window_start[chr_v0 + lvi] - chr_v0;
+                    GeneResult& ri = results[valid_genes[chr_v0 + lvi]];
+                    const double* dcol = Dots_f64.data() + static_cast<size_t>(bi) * static_cast<size_t>(W_g);
+                    for (size_t lvj = lw0; lvj < lvi; ++lvj) {
+                      size_t ridx = lvj - lw0;
+                      int wc = win_col[lvj - w_min];
+                      if (wc < 0) continue;
+                      double rt = dcol[wc - batch_c0];
+                      if (rt < 0.0) rt = 0.0;
+                      else if (rt > 1.0) rt = 1.0;
+                      double final_r = is_multi_s2 ? (0.5 * (ri.corr_row[ridx] + rt)) : rt;
+                      ri.corr_row[ridx] = static_cast<double>(static_cast<float>(final_r));
+                    }
+                  }
+                }
+              };
+              std::vector<std::thread> pool;
+              int nt = std::min<int>(nthreads, static_cast<int>(n_tiles));
+              for (int t = 0; t < nt; ++t) pool.emplace_back(dot_worker);
+              for (auto& th : pool) th.join();
+            }
+          } else {
+            // Large-N fallback (N > 1024): direct U_i^T * U_j via sgemm
+            std::vector<std::vector<float>> U_store(chr_nv);
+            std::vector<int> k_store(chr_nv, 0);
+            std::atomic<size_t> next_u{0};
+            auto u_worker = [&]() {
+              blas::FloatEigenWorkspace eig_ws;
+              std::vector<float> X_g;
+              while (true) {
+                size_t j = next_u.fetch_add(1, std::memory_order_relaxed);
+                if (j >= chr_nv) break;
+                if (!need_pc[j]) continue;
+                int p_obs = decode_gene_X(j, X_g);
+                compute_gene_pc_basis(n_indiv, X_g.data(), p_obs, kTopCorrVarPct, eig_ws, U_store[j], k_store[j]);
+              }
+            };
+            {
+              std::vector<std::thread> pool;
+              for (int t = 0; t < nthreads; ++t) pool.emplace_back(u_worker);
+              for (auto& th : pool) th.join();
+            }
+            std::atomic<size_t> next_i{0};
+            auto c_worker = [&]() {
+              std::vector<float> C_buf;
+              while (true) {
+                size_t lvi = next_i.fetch_add(1, std::memory_order_relaxed);
+                if (lvi >= chr_nv) break;
+                size_t lw0 = window_start[chr_v0 + lvi] - chr_v0;
+                if (lw0 >= lvi) continue;
+                GeneResult& ri = results[valid_genes[chr_v0 + lvi]];
+                int ki = k_store[lvi];
+                for (size_t lvj = lw0; lvj < lvi; ++lvj) {
+                  int kj = k_store[lvj];
+                  double rt = 0.0;
+                  if (ki > 0 && kj > 0) {
+                    C_buf.resize(static_cast<size_t>(ki) * static_cast<size_t>(kj));
+                    blas::sgemm_atb(ki, kj, n_indiv, U_store[lvi].data(), n_indiv,
+                                    U_store[lvj].data(), n_indiv, C_buf.data(), ki);
+                    double ssq = 0.0;
+                    for (float v : C_buf) ssq += static_cast<double>(v) * static_cast<double>(v);
+                    rt = ssq / std::sqrt(static_cast<double>(ki) * static_cast<double>(kj));
+                    if (rt < 0.0) rt = 0.0;
+                    else if (rt > 1.0) rt = 1.0;
+                  }
+                  size_t ridx = lvj - lw0;
+                  double final_r = is_multi_s2 ? (0.5 * (ri.corr_row[ridx] + rt)) : rt;
+                  ri.corr_row[ridx] = static_cast<double>(static_cast<float>(final_r));
+                }
+              }
+            };
+            std::vector<std::thread> pool;
+            for (int t = 0; t < nthreads; ++t) pool.emplace_back(c_worker);
+            for (auto& th : pool) th.join();
+          }
+        }
+      }
 
       chr_v0 = chr_v1;
     }
@@ -1161,18 +2032,33 @@ inline void run_gene_analysis_cached(const GeneAnalysisConfig& cfg) {
     std::setvbuf(fp, buf.data(), _IOFBF, buf.size());
 
     if (!human) std::fprintf(fp, "# nonhuman = 1\n");
-    std::fprintf(fp, "%-15s %3s %10s %10s %6s %6s %8s %10s %12s\n",
-                 "GENE", "CHR", "START", "STOP", "NSNPS", "NPARAM", "N", "ZSTAT", "P");
+    const bool is_multi_out = (cfg.gene_model == GeneAnalysisConfig::GeneModel::kMulti);
+    if (is_multi_out) {
+      std::fprintf(fp, "%-15s %3s %10s %10s %6s %6s %8s %10s %12s %15s %15s\n",
+                   "GENE", "CHR", "START", "STOP", "NSNPS", "NPARAM", "N", "ZSTAT",
+                   "P_MULTI", "P_SNPWISE_MEAN", "P_SNPWISE_TOP1");
+    } else {
+      std::fprintf(fp, "%-15s %3s %10s %10s %6s %6s %8s %10s %12s\n",
+                   "GENE", "CHR", "START", "STOP", "NSNPS", "NPARAM", "N", "ZSTAT", "P");
+    }
     for (uint32_t gi : valid_genes) {
       const CachedGene& cg = cache.gene(gi);
       const GeneResult& r = results[gi];
       std::string gname(cache.gene_name(gi));
       std::string cstr = chr_to_string(cg.chr, human);
-      std::fprintf(fp, "%-15s %3s %10llu %10llu %6d %6d %8d %10.5g %12.5g\n",
-                   gname.c_str(), cstr.c_str(),
-                   static_cast<unsigned long long>(cg.start),
-                   static_cast<unsigned long long>(cg.stop),
-                   r.nsnps, r.nparam, r.nsamp, r.zstat, r.pval);
+      if (is_multi_out) {
+        std::fprintf(fp, "%-15s %3s %10llu %10llu %6d %6d %8d %10.5g %12.5g %15.5g %15.5g\n",
+                     gname.c_str(), cstr.c_str(),
+                     static_cast<unsigned long long>(cg.start),
+                     static_cast<unsigned long long>(cg.stop),
+                     r.nsnps, r.nparam, r.nsamp, r.zstat, r.pval, r.pval_mean, r.pval_top1);
+      } else {
+        std::fprintf(fp, "%-15s %3s %10llu %10llu %6d %6d %8d %10.5g %12.5g\n",
+                     gname.c_str(), cstr.c_str(),
+                     static_cast<unsigned long long>(cg.start),
+                     static_cast<unsigned long long>(cg.stop),
+                     r.nsnps, r.nparam, r.nsamp, r.zstat, r.pval);
+      }
     }
     std::fclose(fp);
   }

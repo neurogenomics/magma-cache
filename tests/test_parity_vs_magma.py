@@ -364,24 +364,27 @@ def main():
         for ext in (".bed", ".bim", ".fam"):
             shutil.copy(plink_prefix + ext, os.path.join(syn_dir, "ref" + ext))
         bim_lines = open(os.path.join(syn_dir, "ref.bim")).read().splitlines()
-        first_snps = [l.split()[1] for l in bim_lines[:6]]
+        first_snps = [l.split()[1] for l in bim_lines[:7]]
         # Strip 'rs' prefix for # PREFIX = rs format
         nums = [s[2:] for s in first_snps]
         with open(os.path.join(syn_dir, "ref.synonyms"), "w") as sf:
             sf.write("# PREFIX = rs\n")
-            sf.write(f"{nums[0]} 9990001\n")             # clean synonym -> rs9990001 maps to first_snps[0]
+            sf.write(f"{nums[0]} 9990001\n")             # 2-hop forward transitive chain: nums[0] -> 9990001 -> 8880001
+            sf.write("9990001 8880001\n")
             sf.write(f"9990002 {nums[1]}\n")             # synonym as col 0 -> rs9990002 maps to first_snps[1]
             sf.write(f"{nums[2]} 9990003 9990004\n")     # two syns of same SNP both in pval -> duplicate drop
             sf.write(f"{nums[3]} 9990005\n")             # cross-line conflict with nums[4]
             sf.write(f"{nums[4]} 9990005\n")
-        # Rewrite pval_full replacing first_snps[0], [1] with their synonyms, and injecting conflict cases
+            sf.write("7770002 7770001\n")                # 2-hop REVERSE-order transitive chain: 7770002 -> 7770001 -> nums[5]
+            sf.write(f"7770001 {nums[5]}\n")
+        # Rewrite pval_full replacing first_snps[0], [1], [5] with chained synonyms, and injecting conflict cases
         syn_pval = os.path.join(syn_dir, "gwas_syn.pval")
         with open(pval_full) as fin, open(syn_pval, "w") as fout:
             fout.write(fin.readline())
             for line in fin:
                 sid, pv = line.split()
                 if sid == first_snps[0]:
-                    fout.write(f"rs9990001\t{pv}\n")
+                    fout.write(f"rs8880001\t{pv}\n")
                 elif sid == first_snps[1]:
                     fout.write(f"rs9990002\t{pv}\n")
                 elif sid == first_snps[2]:
@@ -389,6 +392,8 @@ def main():
                     fout.write(f"rs9990004\t0.5\n")
                 elif sid in (first_snps[3], first_snps[4]):
                     fout.write(f"rs9990005\t{pv}\n")
+                elif sid == first_snps[5]:
+                    fout.write(f"rs7770002\t{pv}\n")
                 else:
                     fout.write(line)
         syn_mldc = os.path.join(syn_dir, "syn.mldc")
@@ -397,8 +402,88 @@ def main():
         run_cmd([MAGMA_BIN, "--bfile", os.path.join(syn_dir, "ref"), "--pval", syn_pval, "N=50000", "--gene-annot", ref_ann + ".genes.annot", "--out", ref_syn])
         run_cmd([CACHE_BIN, "--build-ld-cache", syn_mldc, "--bfile", os.path.join(syn_dir, "ref"), "--gene-annot", cand_ann + ".genes.annot", "--threads", "4"])
         run_cmd([CACHE_BIN, "--ld-cache", syn_mldc, "--pval", syn_pval, "N=50000", "--out", cand_syn, "--threads", "4"])
-        compare_genes_out(ref_syn + ".genes.out", cand_syn + ".genes.out", "Stage D (.synonyms auto-detect)")
-        compare_genes_raw(ref_syn + ".genes.raw", cand_syn + ".genes.raw", "Stage D (.synonyms auto-detect)")
+        compare_genes_out(ref_syn + ".genes.out", cand_syn + ".genes.out", "Stage D (.synonyms transitive + conflict)")
+        compare_genes_raw(ref_syn + ".genes.raw", cand_syn + ".genes.raw", "Stage D (.synonyms transitive + conflict)")
+
+        # Stage E: Clean-room snp-wise=top,1 & snp-wise=multi determinism (1T==8T), Sidak bound,
+        # exact r_multi = 0.5*(r_mean + r_top1) identity, and differential parity vs official MAGMA v1.10
+        cand_m1 = os.path.join(workdir, "cand_multi_1t")
+        cand_m8 = os.path.join(workdir, "cand_multi_8t")
+        cand_top1 = os.path.join(workdir, "cand_top1_1t")
+        cand_top8 = os.path.join(workdir, "cand_top1_8t")
+        run_cmd([CACHE_BIN, "--ld-cache", mldc_r0, "--pval", pval_full, "N=50000", "--gene-model", "snp-wise=multi", "--seed", "12345", "--out", cand_m1, "--threads", "1"])
+        run_cmd([CACHE_BIN, "--ld-cache", mldc_r0, "--pval", pval_full, "N=50000", "--gene-model", "snp-wise=multi", "--seed", "12345", "--out", cand_m8, "--threads", "8"])
+        run_cmd([CACHE_BIN, "--ld-cache", mldc_r0, "--pval", pval_full, "N=50000", "--gene-model", "snp-wise=top,1", "--seed", "12345", "--out", cand_top1, "--threads", "1"])
+        run_cmd([CACHE_BIN, "--ld-cache", mldc_r0, "--pval", pval_full, "N=50000", "--gene-model", "snp-wise=top,1", "--seed", "12345", "--out", cand_top8, "--threads", "8"])
+        with open(cand_m1 + ".genes.out") as f1, open(cand_m8 + ".genes.out") as f2:
+            txt_m1, txt_m8 = f1.read(), f2.read()
+            assert txt_m1 == txt_m8, "Non-deterministic snp-wise=multi .genes.out across threads!"
+        with open(cand_m1 + ".genes.raw") as f1, open(cand_m8 + ".genes.raw") as f2:
+            assert f1.read() == f2.read(), "Non-deterministic snp-wise=multi .genes.raw across threads!"
+        with open(cand_top1 + ".genes.out") as f1, open(cand_top8 + ".genes.out") as f2:
+            assert f1.read() == f2.read(), "Non-deterministic snp-wise=top,1 .genes.out across threads!"
+        with open(cand_top1 + ".genes.raw") as f1, open(cand_top8 + ".genes.raw") as f2:
+            assert f1.read() == f2.read(), "Non-deterministic snp-wise=top,1 .genes.raw across threads!"
+        m_lines = [l.split() for l in txt_m1.strip().splitlines()]
+        assert m_lines[0][-3:] == ["P_MULTI", "P_SNPWISE_MEAN", "P_SNPWISE_TOP1"], f"Bad multi header: {m_lines[0]}"
+        # Verify P_SNPWISE_MEAN in multi matches Stage B1 mean p-values identically & r_multi == 0.5*(r_mean + r_top1)
+        b1_p = {l.split()[0]: float(l.split()[8]) for l in open(cand_b1 + ".genes.out").read().strip().splitlines()[1:]}
+        for row in m_lines[1:]:
+            pm = float(row[9])
+            assert abs(pm - b1_p[row[0]]) <= 1e-6, f"P_SNPWISE_MEAN mismatch on {row[0]}: {pm} vs {b1_p[row[0]]}"
+            assert 0.0 < float(row[8]) <= 1.0 and 0.0 < float(row[10]) <= 1.0
+        raw_mean = parse_genes_raw(cand_b1 + ".genes.raw")
+        raw_top1 = parse_genes_raw(cand_top8 + ".genes.raw")
+        raw_multi = parse_genes_raw(cand_m8 + ".genes.raw")
+        for g in raw_multi:
+            assert len(raw_multi[g]) == len(raw_mean[g]) == len(raw_top1[g])
+            for k in range(9, len(raw_multi[g])):
+                exp_r = 0.5 * (float(raw_mean[g][k]) + float(raw_top1[g][k]))
+                assert abs(float(raw_multi[g][k]) - exp_r) <= 1e-5, f"r_multi != 0.5*(r_mean+r_top1) on {g}"
+        # Differential parity vs official MAGMA v1.10 snp-wise=multi on 6 diverse genes (1-SNP, collinear, 2-block 320-SNP, overlapping/nearby)
+        sub_annot = os.path.join(workdir, "sub6.genes.annot")
+        sub_genes = {"G_SINGLE", "G_COLLIN", "G_BIGBLK", "G_OVLP1", "G_NEAR1", "G_NEAR2"}
+        with open(ref_ann + ".genes.annot") as fin, open(sub_annot, "w") as fout:
+            for line in fin:
+                if line.startswith("#") or line.split()[0] in sub_genes:
+                    fout.write(line)
+        # Use moderate p-values (>= 1e-3) so official MAGMA finishes in <2s while exercising 1-SNP, collinear, 2-block & correlations!
+        pval_mod = os.path.join(workdir, "gwas_mod.pval")
+        with open(pval_full) as fin, open(pval_mod, "w") as fout:
+            fout.write(fin.readline())
+            for line in fin:
+                sid, pv = line.split()
+                v = max(float(pv), 2e-3)
+                fout.write(f"{sid}\t{v:.8e}\n")
+        ref_mu = os.path.join(workdir, "ref_multi6")
+        cand_mu = os.path.join(workdir, "cand_multi6")
+        sub_mldc = os.path.join(workdir, "sub6.mldc")
+        run_cmd([MAGMA_BIN, "--bfile", plink_prefix, "--pval", pval_mod, "N=50000", "--gene-annot", sub_annot, "--gene-model", "snp-wise=multi", "--seed", "12345", "--out", ref_mu])
+        run_cmd([CACHE_BIN, "--build-ld-cache", sub_mldc, "--bfile", plink_prefix, "--gene-annot", sub_annot, "--threads", "4"])
+        run_cmd([CACHE_BIN, "--ld-cache", sub_mldc, "--pval", pval_mod, "N=50000", "--gene-model", "snp-wise=multi", "--seed", "12345", "--out", cand_mu, "--threads", "4"])
+        _, ref_mu_tbl = parse_table(ref_mu + ".genes.out")
+        _, cand_mu_tbl = parse_table(cand_mu + ".genes.out")
+        max_mu_dz = max(abs(float(ref_mu_tbl[g]["ZSTAT"]) - float(cand_mu_tbl[g]["ZSTAT"])) for g in ref_mu_tbl)
+        max_mu_dnp = max(abs(int(ref_mu_tbl[g]["NPARAM"]) - int(cand_mu_tbl[g]["NPARAM"])) for g in ref_mu_tbl)
+        r_ref_raw = parse_genes_raw(ref_mu + ".genes.raw")
+        r_cand_raw = parse_genes_raw(cand_mu + ".genes.raw")
+        c_ref = np.array([float(x) for g in r_ref_raw for x in r_ref_raw[g][9:]])
+        c_cand = np.array([float(x) for g in r_ref_raw for x in r_cand_raw[g][9:]])
+        mu_corr_r = float(np.corrcoef(c_ref, c_cand)[0, 1])
+        mu_corr_max = float(np.max(np.abs(c_ref - c_cand)))
+        assert max_mu_dz < 0.15, f"Stage E multi ZSTAT drift too large: {max_mu_dz}"
+        # Verify exact NPARAM on 1-SNP and collinear genes, and bounded relative tolerance on synthetic AR(1)
+        assert int(ref_mu_tbl["G_SINGLE"]["NPARAM"]) == int(cand_mu_tbl["G_SINGLE"]["NPARAM"])
+        assert int(ref_mu_tbl["G_COLLIN"]["NPARAM"]) == int(cand_mu_tbl["G_COLLIN"]["NPARAM"])
+        max_mu_rel_np = max(abs(int(ref_mu_tbl[g]["NPARAM"]) - int(cand_mu_tbl[g]["NPARAM"])) / max(1, int(ref_mu_tbl[g]["NPARAM"])) for g in ref_mu_tbl)
+        assert max_mu_rel_np < 0.30, f"Stage E multi relative NPARAM drift too large: {max_mu_rel_np:.3f}"
+        assert mu_corr_r > 0.97 and mu_corr_max < 0.12, f"Stage E multi raw corr drift: r={mu_corr_r}, max={mu_corr_max}"
+        # Verify multi .genes.raw feeds cleanly into Stage C GLS
+        cand_mc = os.path.join(workdir, "cand_multi_c")
+        run_cmd([CACHE_BIN, "--gene-results", cand_m8 + ".genes.raw", "--gene-covar", covar_file, "--model", "direction=pos", "--out", cand_mc, "--threads", "4"])
+        assert os.path.exists(cand_mc + ".gsa.out") and os.path.exists(cand_top8 + ".genes.out")
+        print(f"[Stage E (snp-wise=top,1 & multi)] 1T==8T BYTE-FOR-BYTE IDENTICAL, exact r_multi identity, "
+              f"vs MAGMA multi: max|dZ|={max_mu_dz:.4f}, max_rel_dNP={max_mu_rel_np:.3f}, raw corr r={mu_corr_r:.5f} max={mu_corr_max:.4f}, Stage C OK!")
 
         print("\nALL SYNTHETIC PARITY CHECKS PASSED!")
     finally:

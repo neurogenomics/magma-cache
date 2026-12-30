@@ -27,8 +27,9 @@ namespace mc {
 // Compact, zero-deserialization, 16-byte aligned flat binary store built once
 // per (PLINK reference panel, .genes.annot) pair.
 
-static constexpr char kCacheMagic[8] = {'M', 'L', 'D', 'C', '0', '0', '0', '2'};
-static constexpr uint32_t kCacheVersion = 2;
+static constexpr char kCacheMagicV2[8] = {'M', 'L', 'D', 'C', '0', '0', '0', '2'};
+static constexpr char kCacheMagic[8] = {'M', 'L', 'D', 'C', '0', '0', '0', '3'};
+static constexpr uint32_t kCacheVersion = 3;
 static constexpr uint32_t kEmptySlot = 0xFFFFFFFFu;
 static constexpr uint64_t kNoRTri = 0xFFFFFFFFFFFFFFFFULL;
 
@@ -330,61 +331,118 @@ struct ParsedAnnotGene {
 };
 
 inline void parse_gene_annot_with_plink(const std::string& annot_path, const PlinkDataset& plink,
-                                        std::vector<ParsedAnnotGene>& out_genes, bool& out_human) {
+                                        std::vector<ParsedAnnotGene>& out_genes, bool& out_human,
+                                        int nthreads = 1) {
   MappedFile f(annot_path);
   out_human = true;
   out_genes.clear();
 
-  const char* p = f.data();
-  const char* end = p + f.size();
-  std::vector<std::string_view> toks;
-  toks.reserve(512);
-  std::vector<uint32_t> snp_buf;
+  const char* p0 = f.data();
+  const char* end = p0 + f.size();
 
-  while (p < end) {
-    const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-    const char* le = nl ? nl : end;
-    std::string_view line(p, static_cast<size_t>(le - p));
-    p = nl ? (nl + 1) : end;
-
-    // Trim leading whitespace
-    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
-    if (line.empty()) continue;
-    if (line.front() == '#') {
-      if (line.find("nonhuman") != std::string_view::npos) out_human = false;
-      continue;
+  // Scan leading comments for # nonhuman
+  const char* body_start = p0;
+  {
+    const char* p = p0;
+    while (p < end) {
+      const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+      const char* le = nl ? nl : end;
+      std::string_view line(p, static_cast<size_t>(le - p));
+      while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) {
+        line.remove_prefix(1);
+      }
+      if (line.empty()) {
+        p = nl ? (nl + 1) : end;
+        body_start = p;
+        continue;
+      }
+      if (line.front() == '#') {
+        if (line.find("nonhuman") != std::string_view::npos) out_human = false;
+        p = nl ? (nl + 1) : end;
+        body_start = p;
+        continue;
+      }
+      break;
     }
+  }
 
-    if (split_ws(line, toks) < 3) continue;
-    // Parse CHR:START:STOP
-    std::string_view loc = toks[1];
-    size_t c1 = loc.find(':');
-    size_t c2 = (c1 == std::string_view::npos) ? std::string_view::npos : loc.find(':', c1 + 1);
-    if (c1 == std::string_view::npos || c2 == std::string_view::npos) continue;
+  const size_t body_bytes = static_cast<size_t>(end - body_start);
+  int nt = std::max(1, nthreads);
+  int nchunks = (body_bytes >= 256 * 1024 && nt > 1) ? std::min(nt, 16) : 1;
+  std::vector<const char*> bounds(nchunks + 1);
+  bounds[0] = body_start;
+  bounds[nchunks] = end;
+  for (int c = 1; c < nchunks; ++c) {
+    const char* guess = body_start + (body_bytes * static_cast<size_t>(c)) / static_cast<size_t>(nchunks);
+    const char* nl = static_cast<const char*>(std::memchr(guess, '\n', static_cast<size_t>(end - guess)));
+    bounds[c] = nl ? (nl + 1) : end;
+  }
 
-    int chr = parse_chr(loc.substr(0, c1), out_human);
-    if (chr < 1 || chr > 23) continue;  // Autosomes + chrX (matching MAGMA)
-    uint64_t gstart = 0, gstop = 0;
-    if (!parse_u64(loc.substr(c1 + 1, c2 - c1 - 1), gstart) || !parse_u64(loc.substr(c2 + 1), gstop)) {
-      continue;
+  std::vector<std::vector<ParsedAnnotGene>> chunk_genes(nchunks);
+  const bool human = out_human;
+  auto parse_chunk = [&](int cid) {
+    const char* cp = bounds[cid];
+    const char* cend = bounds[cid + 1];
+    auto& dst = chunk_genes[cid];
+    std::vector<std::string_view> toks;
+    toks.reserve(512);
+    std::vector<uint32_t> snp_buf;
+    while (cp < cend) {
+      const char* nl = static_cast<const char*>(std::memchr(cp, '\n', static_cast<size_t>(cend - cp)));
+      const char* le = nl ? nl : cend;
+      std::string_view line(cp, static_cast<size_t>(le - cp));
+      cp = nl ? (nl + 1) : cend;
+
+      while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+      if (line.empty() || line.front() == '#') continue;
+
+      if (split_ws(line, toks) < 3) continue;
+      std::string_view loc = toks[1];
+      size_t c1 = loc.find(':');
+      size_t c2 = (c1 == std::string_view::npos) ? std::string_view::npos : loc.find(':', c1 + 1);
+      if (c1 == std::string_view::npos || c2 == std::string_view::npos) continue;
+
+      int chr = parse_chr(loc.substr(0, c1), human);
+      if (chr < 1 || chr > 23) continue;
+      uint64_t gstart = 0, gstop = 0;
+      if (!parse_u64(loc.substr(c1 + 1, c2 - c1 - 1), gstart) || !parse_u64(loc.substr(c2 + 1), gstop)) {
+        continue;
+      }
+
+      snp_buf.clear();
+      snp_buf.reserve(toks.size() - 2);
+      for (size_t i = 2; i < toks.size(); ++i) {
+        int64_t idx = plink.find_snp(toks[i]);
+        if (idx >= 0) snp_buf.push_back(static_cast<uint32_t>(idx));
+      }
+      if (snp_buf.empty()) continue;
+      std::sort(snp_buf.begin(), snp_buf.end());
+      snp_buf.erase(std::unique(snp_buf.begin(), snp_buf.end()), snp_buf.end());
+
+      ParsedAnnotGene g;
+      g.name = std::string(toks[0]);
+      g.chr = chr;
+      g.start = gstart;
+      g.stop = gstop;
+      g.bim_snps = snp_buf;
+      dst.push_back(std::move(g));
     }
+  };
 
-    snp_buf.clear();
-    for (size_t i = 2; i < toks.size(); ++i) {
-      int64_t idx = plink.find_snp(toks[i]);
-      if (idx >= 0) snp_buf.push_back(static_cast<uint32_t>(idx));
-    }
-    if (snp_buf.empty()) continue;
-    std::sort(snp_buf.begin(), snp_buf.end());
-    snp_buf.erase(std::unique(snp_buf.begin(), snp_buf.end()), snp_buf.end());
+  if (nchunks == 1) {
+    parse_chunk(0);
+  } else {
+    std::vector<std::thread> pool;
+    pool.reserve(nchunks);
+    for (int c = 0; c < nchunks; ++c) pool.emplace_back(parse_chunk, c);
+    for (auto& th : pool) th.join();
+  }
 
-    ParsedAnnotGene g;
-    g.name = std::string(toks[0]);
-    g.chr = chr;
-    g.start = gstart;
-    g.stop = gstop;
-    g.bim_snps = snp_buf;
-    out_genes.push_back(std::move(g));
+  size_t total = 0;
+  for (const auto& cg : chunk_genes) total += cg.size();
+  out_genes.reserve(total);
+  for (auto& cg : chunk_genes) {
+    for (auto& g : cg) out_genes.push_back(std::move(g));
   }
 }
 
@@ -400,9 +458,12 @@ class LdCacheReader {
       throw std::runtime_error("LD cache file too small: " + path);
     }
     hdr_ = reinterpret_cast<const CacheHeader*>(file_.bytes());
-    if (std::memcmp(hdr_->magic, kCacheMagic, 8) != 0 || hdr_->version != kCacheVersion) {
+    bool is_v3 = (std::memcmp(hdr_->magic, kCacheMagic, 8) == 0 && hdr_->version == 3);
+    bool is_v2 = (std::memcmp(hdr_->magic, kCacheMagicV2, 8) == 0 && hdr_->version == 2);
+    if (!is_v3 && !is_v2) {
       throw std::runtime_error("Invalid or unsupported LD cache file: " + path);
     }
+    is_v3_ = is_v3;
     if (hdr_->total_file_size != file_.size()) {
       throw std::runtime_error("LD cache file truncated/corrupted: " + path);
     }
@@ -441,8 +502,28 @@ class LdCacheReader {
     return std::string_view(snp_names_blob_ + o0, static_cast<size_t>(o1 - o0 - 1));
   }
 
-  // O(1) zero-allocation open-addressed lookup directly on mmap'd hash table (resolves primary & synonyms!)
+  // O(1) zero-allocation open-addressed lookup directly on mmap'd hash table (resolves primary & synonyms!).
+  // In v3, numeric "rs<digits>" (~99.8% of SNPs) resolves in 1 cache-line probe with ZERO string-blob deref!
   inline int32_t find_snp(std::string_view rsid) const {
+    if (is_v3_) {
+      uint64_t slot_h = 0;
+      uint64_t key = make_snp_key(rsid, slot_h);
+      uint64_t slot = slot_h & hash_mask_;
+      if (key & kNumericSnpBit) {
+        while (true) {
+          const CacheHashEntry& e = hash_table_[slot];
+          if (e.snp_idx == kEmptySlot) return -1;
+          if (e.hash == key) return static_cast<int32_t>(e.snp_idx);
+          slot = (slot + 1) & hash_mask_;
+        }
+      }
+      while (true) {
+        const CacheHashEntry& e = hash_table_[slot];
+        if (e.snp_idx == kEmptySlot) return -1;
+        if (e.hash == key && snp_name(e.name_idx) == rsid) return static_cast<int32_t>(e.snp_idx);
+        slot = (slot + 1) & hash_mask_;
+      }
+    }
     uint64_t h = fnv1a_64(rsid);
     uint64_t slot = h & hash_mask_;
     while (true) {
@@ -504,6 +585,7 @@ class LdCacheReader {
   const float* r_tri_data_ = nullptr;
   const CachedGeneCorr* gene_corr_edges_ = nullptr;
   uint64_t hash_mask_ = 0;
+  bool is_v3_ = false;
 };
 
 // ============================================================================
@@ -528,15 +610,15 @@ inline void build_ld_cache(const BuildCacheConfig& cfg) {
   std::cerr << "[magma-cache] Building LD cache with " << nthreads << " threads (r_cap=" << cfg.r_cap << ")...\n";
 
   PlinkDataset plink;
-  plink.load(cfg.bfile_prefix);
-  plink.load_synonyms(cfg.synonyms_file, cfg.synonym_dup);
+  plink.load(cfg.bfile_prefix, nthreads);
+  plink.load_synonyms(cfg.synonyms_file, cfg.synonym_dup, nthreads);
   const int n_indiv = plink.n_indiv();
   const size_t bps = plink.bytes_per_snp();
   const int block_sz = compute_block_size(n_indiv);
 
   std::vector<ParsedAnnotGene> parsed_genes;
   bool human_chr = true;
-  parse_gene_annot_with_plink(cfg.gene_annot_file, plink, parsed_genes, human_chr);
+  parse_gene_annot_with_plink(cfg.gene_annot_file, plink, parsed_genes, human_chr, nthreads);
   if (parsed_genes.empty()) throw std::runtime_error("No genes with valid SNPs in gene-annot");
 
   // Collect all unique bim SNP indices referenced by at least one gene
@@ -569,9 +651,8 @@ inline void build_ld_cache(const BuildCacheConfig& cfg) {
     for (auto& th : pool) th.join();
   }
 
-  // Keep only QC-passing, non-dropped SNPs, assign compact unique_snp_idx 0..M-1
-  std::unordered_map<uint32_t, uint32_t> bim_to_uid;
-  bim_to_uid.reserve(unique_bim.size());
+  // Keep only QC-passing, non-dropped SNPs, assign compact unique_snp_idx 0..M-1 via flat array!
+  std::vector<uint32_t> bim_to_uid(plink.n_snps(), kEmptySlot);
   std::vector<uint32_t> kept_bim;
   std::vector<SnpQcStats> kept_qc;
   kept_bim.reserve(unique_bim.size());
@@ -579,7 +660,7 @@ inline void build_ld_cache(const BuildCacheConfig& cfg) {
   for (size_t i = 0; i < unique_bim.size(); ++i) {
     if (cand_qc[i].valid && !plink.is_bim_dropped(unique_bim[i])) {
       uint32_t uid = static_cast<uint32_t>(kept_bim.size());
-      bim_to_uid.emplace(unique_bim[i], uid);
+      bim_to_uid[unique_bim[i]] = uid;
       kept_bim.push_back(unique_bim[i]);
       kept_qc.push_back(cand_qc[i]);
     }
@@ -591,16 +672,34 @@ inline void build_ld_cache(const BuildCacheConfig& cfg) {
   std::vector<std::pair<std::string_view, uint32_t>> kept_syns;
   kept_syns.reserve(plink.synonyms().size());
   for (const auto& kv : plink.synonyms()) {
-    auto it = bim_to_uid.find(kv.second);
-    if (it != bim_to_uid.end()) {
-      kept_syns.emplace_back(std::string_view(kv.first), it->second);
+    uint32_t uid = bim_to_uid[kv.second];
+    if (uid != kEmptySlot) {
+      kept_syns.emplace_back(std::string_view(kv.first), uid);
     }
   }
   const uint64_t n_syns = kept_syns.size();
   const uint64_t total_names = n_unique + n_syns;
 
-  // Pack deduplicated 2-bit .bed rows & build SNP names (+ synonyms) + open-addressed hash table
+  // Pack deduplicated 2-bit .bed rows (parallel!) & build v3 numeric+string open-addressed hash table
   std::vector<uint8_t> packed_bed(n_unique * bps);
+  {
+    std::atomic<uint64_t> next_i{0};
+    auto copy_worker = [&]() {
+      while (true) {
+        uint64_t a = next_i.fetch_add(4096, std::memory_order_relaxed);
+        if (a >= n_unique) break;
+        uint64_t b = std::min(a + 4096, n_unique);
+        for (uint64_t i = a; i < b; ++i) {
+          std::memcpy(packed_bed.data() + i * bps, plink.bed_row(kept_bim[i]), bps);
+        }
+      }
+    };
+    std::vector<std::thread> pool;
+    int nt = (n_unique >= 8192) ? nthreads : 1;
+    for (int t = 0; t < nt; ++t) pool.emplace_back(copy_worker);
+    for (auto& th : pool) th.join();
+  }
+
   std::string snp_names_blob;
   snp_names_blob.reserve(total_names * 12);
   std::vector<uint64_t> snp_name_offsets(total_names + 1, 0);
@@ -611,16 +710,16 @@ inline void build_ld_cache(const BuildCacheConfig& cfg) {
   const uint64_t ht_mask = ht_cap - 1;
 
   for (uint64_t i = 0; i < n_unique; ++i) {
-    std::memcpy(packed_bed.data() + i * bps, plink.bed_row(kept_bim[i]), bps);
-    const std::string& rsid = plink.snp_id(kept_bim[i]);
+    std::string_view rsid = plink.snp_id(kept_bim[i]);
     snp_name_offsets[i] = snp_names_blob.size();
-    snp_names_blob.append(rsid);
+    snp_names_blob.append(rsid.data(), rsid.size());
     snp_names_blob.push_back('\0');
 
-    uint64_t h = fnv1a_64(rsid);
-    uint64_t slot = h & ht_mask;
+    uint64_t slot_h = 0;
+    uint64_t key = make_snp_key(rsid, slot_h);
+    uint64_t slot = slot_h & ht_mask;
     while (hash_table[slot].snp_idx != kEmptySlot) slot = (slot + 1) & ht_mask;
-    hash_table[slot] = {h, static_cast<uint32_t>(i), static_cast<uint32_t>(i)};
+    hash_table[slot] = {key, static_cast<uint32_t>(i), static_cast<uint32_t>(i)};
   }
   for (uint64_t j = 0; j < n_syns; ++j) {
     uint64_t name_i = n_unique + j;
@@ -630,10 +729,11 @@ inline void build_ld_cache(const BuildCacheConfig& cfg) {
     snp_names_blob.append(sname.data(), sname.size());
     snp_names_blob.push_back('\0');
 
-    uint64_t h = fnv1a_64(sname);
-    uint64_t slot = h & ht_mask;
+    uint64_t slot_h = 0;
+    uint64_t key = make_snp_key(sname, slot_h);
+    uint64_t slot = slot_h & ht_mask;
     while (hash_table[slot].snp_idx != kEmptySlot) slot = (slot + 1) & ht_mask;
-    hash_table[slot] = {h, target_uid, static_cast<uint32_t>(name_i)};
+    hash_table[slot] = {key, target_uid, static_cast<uint32_t>(name_i)};
   }
   snp_name_offsets[total_names] = snp_names_blob.size();
 
@@ -671,10 +771,10 @@ inline void build_ld_cache(const BuildCacheConfig& cfg) {
     w.snps.reserve(pg.bim_snps.size());
     double mac_sum = 0.0;
     for (uint32_t bidx : pg.bim_snps) {
-      auto it = bim_to_uid.find(bidx);
-      if (it != bim_to_uid.end()) {
-        w.snps.push_back(it->second);
-        mac_sum += static_cast<double>(kept_qc[it->second].mac);
+      uint32_t uid = bim_to_uid[bidx];
+      if (uid != kEmptySlot) {
+        w.snps.push_back(uid);
+        mac_sum += static_cast<double>(kept_qc[uid].mac);
       }
     }
     if (!w.snps.empty()) {

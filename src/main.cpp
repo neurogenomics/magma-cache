@@ -19,10 +19,11 @@ void print_usage() {
       << "     magma-cache --annotate [window=UP[,DOWN]] --snp-loc <file> --gene-loc <file> --out <prefix>\n"
       << "  2. Build reusable mmap binary LD reference cache (.mldc):\n"
       << "     magma-cache --build-ld-cache <out.mldc> --bfile <plink> --gene-annot <file.genes.annot> [--r-cap 0] [--threads N]\n"
-      << "  3. Fast cached gene analysis (warm cache -> 50x-300x multi-GWAS speedup):\n"
+      << "  3. Fast cached gene analysis (warm cache -> 50x-500x multi-GWAS speedup):\n"
       << "     magma-cache --ld-cache <ref.mldc> --pval <gwas> [N=...|ncol=...] [use=SNP,P] [duplicate=drop|first|last|error]\n"
-      << "                 [--gene-annot <file>] [--genes-only] [--exact-imhof] [--out <prefix>] [--threads N]\n"
-      << "     (Also supports cold --bfile <plink> --gene-annot <file> --pval <gwas> by building an ephemeral/cached LD store)\n"
+      << "                 [--gene-model snp-wise=mean|top,1|multi] [--seed N] [--gene-annot <file>] [--genes-only]\n"
+      << "                 [--exact-imhof] [--out <prefix>] [--threads N]\n"
+      << "     (Also supports cold --bfile <plink> --gene-annot <file> --pval <gwas> by building a temporary LD store)\n"
       << "  4. Batched BLAS gene-set / gene-covar GLS analysis:\n"
       << "     magma-cache --gene-results <file.genes.raw> --gene-covar <ctd.txt> [--set-annot <sets.txt>]\n"
       << "                 [--gsa-cache <inv.gsac>] [--model direction=pos|neg|twosided condition=... condition-residualize=...]\n"
@@ -149,16 +150,29 @@ int main(int argc, char** argv) {
       } else if (f.name == "exact-imhof") {
         gene_cfg.exact_imhof = true;
       } else if (f.name == "gene-model") {
-        // Accept snp-wise=mean[,P] (clean-room default); warn cleanly if multi requested
+        // Supports snp-wise=mean[,P], snp-wise=top[,1], snp-wise=multi, multi=snp-wise
         for (const auto& mod : f.args) {
           if (mod.rfind("snp-wise=", 0) == 0) {
             auto parts = split_comma(mod.substr(9));
-            if (!parts.empty() && parts[0] == "mean" && parts.size() > 1) {
-              double pexp = std::atof(parts[1].c_str());
-              if (pexp > 0) gene_cfg.imhof_pval_cutoff = std::pow(10.0, -pexp);
+            if (!parts.empty()) {
+              if (parts[0] == "mean") {
+                gene_cfg.gene_model = mc::GeneAnalysisConfig::GeneModel::kMean;
+                if (parts.size() > 1) {
+                  double pexp = std::atof(parts[1].c_str());
+                  if (pexp > 0) gene_cfg.imhof_pval_cutoff = std::pow(10.0, -pexp);
+                }
+              } else if (parts[0] == "top") {
+                gene_cfg.gene_model = mc::GeneAnalysisConfig::GeneModel::kTop1;
+              } else if (parts[0] == "multi") {
+                gene_cfg.gene_model = mc::GeneAnalysisConfig::GeneModel::kMulti;
+              }
             }
+          } else if (mod == "multi=snp-wise" || mod == "multi=all" || mod == "multi") {
+            gene_cfg.gene_model = mc::GeneAnalysisConfig::GeneModel::kMulti;
           }
         }
+      } else if (f.name == "seed" && !f.args.empty()) {
+        gene_cfg.seed = static_cast<uint64_t>(std::strtoull(f.args[0].c_str(), nullptr, 10));
       } else if (f.name == "pval" && !f.args.empty()) {
         gene_cfg.pval_file = f.args[0];
         for (size_t i = 1; i < f.args.size(); ++i) {

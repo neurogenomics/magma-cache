@@ -272,6 +272,61 @@ inline uint64_t fnv1a_64(std::string_view s) {
   return h;
 }
 
+// Fast 64-bit SplitMix hash mixer for numeric rsIDs
+inline uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+// Parse strict canonical numeric rsID "rs<digits>" into 63-bit unsigned integer.
+// Rejects leading zeros (except "rs0") so "rs01" != "rs1", and rejects overflow >= 2^62.
+inline bool parse_rs_num(std::string_view s, uint64_t& out_num) {
+  if (s.size() < 3 || s.size() > 20 || s[0] != 'r' || s[1] != 's') return false;
+  if (s.size() > 3 && s[2] == '0') return false;
+  uint64_t val = 0;
+  for (size_t i = 2; i < s.size(); ++i) {
+    unsigned char d = static_cast<unsigned char>(s[i] - '0');
+    if (d > 9u) return false;
+    val = val * 10ULL + static_cast<uint64_t>(d);
+  }
+  if (val >= (1ULL << 62)) return false;
+  out_num = val;
+  return true;
+}
+
+// Parse bare ASCII digits (used with "# PREFIX = rs" in .synonyms without concatenation!).
+inline bool parse_bare_rs_digits(std::string_view s, uint64_t& out_num) {
+  if (s.empty() || s.size() > 18) return false;
+  if (s.size() > 1 && s[0] == '0') return false;
+  uint64_t val = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    unsigned char d = static_cast<unsigned char>(s[i] - '0');
+    if (d > 9u) return false;
+    val = val * 10ULL + static_cast<uint64_t>(d);
+  }
+  if (val >= (1ULL << 62)) return false;
+  out_num = val;
+  return true;
+}
+
+static constexpr uint64_t kNumericSnpBit = (1ULL << 63);
+
+// Compute unified 64-bit SNP key and table slot hash:
+// - Numeric "rs<digits>": key = kNumericSnpBit | digits (exact 63-bit identity -> 0 string compares!)
+// - Any other ID:         key = fnv1a_64(s) & ~kNumericSnpBit (top bit 0 -> string compare fallback)
+inline uint64_t make_snp_key(std::string_view s, uint64_t& out_slot_hash) {
+  uint64_t num = 0;
+  if (parse_rs_num(s, num)) {
+    out_slot_hash = splitmix64(num);
+    return kNumericSnpBit | num;
+  }
+  uint64_t h = fnv1a_64(s) & ~kNumericSnpBit;
+  out_slot_hash = h;
+  return h;
+}
+
 inline bool ends_with(std::string_view s, std::string_view suffix) {
   return s.size() >= suffix.size() &&
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;

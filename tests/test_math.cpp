@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "blas_lapack.hpp"
+#include "io_utils.hpp"
 #include "math_stats.hpp"
 
 int main() {
@@ -144,5 +145,31 @@ int main() {
     }
   }
   std::cout << "PASS empirical_chisq_sum_pval (quick + Cramér Pigeonhole + shortcut)\n";
+
+  // 8. Test numeric rsID key parsing & collision isolation (make_snp_key / parse_rs_num)
+  {
+    uint64_t num = 0;
+    if (!mc::parse_rs_num("rs123456789", num) || num != 123456789ULL) {
+      std::cerr << "FAIL parse_rs_num valid\n";
+      return 1;
+    }
+    if (!mc::parse_rs_num("rs0", num) || num != 0ULL) {
+      std::cerr << "FAIL parse_rs_num rs0\n";
+      return 1;
+    }
+    if (mc::parse_rs_num("rs01", num) || mc::parse_rs_num("rs", num) ||
+        mc::parse_rs_num("rs12a", num) || mc::parse_rs_num("chr1:100", num)) {
+      std::cerr << "FAIL parse_rs_num invalid accepted\n";
+      return 1;
+    }
+    uint64_t h1 = 0, h2 = 0;
+    uint64_t k1 = mc::make_snp_key("rs1", h1);
+    uint64_t k2 = mc::make_snp_key("rs01", h2);
+    if (!(k1 & mc::kNumericSnpBit) || (k2 & mc::kNumericSnpBit) || k1 == k2) {
+      std::cerr << "FAIL make_snp_key numeric vs leading-zero\n";
+      return 1;
+    }
+  }
+  std::cout << "PASS make_snp_key / parse_rs_num\n";
   return 0;
 }

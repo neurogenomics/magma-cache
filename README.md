@@ -10,16 +10,17 @@ Official MAGMA v1.10 is distributed under an *All Rights Reserved* license (`"ma
 
 ## Architecture
 
-### 1. Memory-Mapped Binary LD Cache (`.mldc` v2)
-Built **once** per `(reference PLINK panel, .genes.annot)` via `--build-ld-cache`:
-- **Zero-copy mmap SNP & synonym lookup**: 64-bit FNV-1a+Murmur3 open-addressed hash table mapped directly from disk (`MADV_RANDOM`), automatically loading `<bfile>.synonyms` (`# PREFIX = rs`, `synonym-dup=skip|drop|skip-dup|drop-dup|error`, or explicit `--synonyms <file>` / `synonyms=0`) and baking all active SNP synonyms directly into the mmap'd hash table for single-probe $O(1)$ resolution alongside a parallel lock-free ASCII `.pval` parser (`0.012–0.03s` for 273k GWAS lines).
+### 1. Memory-Mapped Binary LD Cache (`.mldc` v3, backward-compatible with v2)
+Built **once** per `(reference PLINK panel, .genes.annot)` via `--build-ld-cache` (parallel `mmap` `.bim`, `.synonyms`, and `.genes.annot` parsers with flat open-addressed numeric `rs<digits>` indexing — zero `std::string` heap allocations on 22.66M SNPs):
+- **Single-probe numeric `rs<digits>` + string mmap SNP & synonym lookup**: `.mldc` v3 encodes canonical `rs<digits>` primary & synonym IDs directly as exact 63-bit keys (`kNumericSnpBit | digits`, SplitMix64 slot hash) inside the mmap'd hash table, resolving ~99.8% of GWAS SNPs in a **single cache-line probe with zero string-blob dereference**, while non-`rs<digits>` IDs fall back seamlessly to FNV-1a+string comparison. Automatically loads `<bfile>.synonyms` (`# PREFIX = rs`, full transitive multi-line Union-Find equivalence components in arbitrary forward/reverse order, `synonym-dup=skip|drop|skip-dup|drop-dup|error`, or explicit `--synonyms <file>` / `synonyms=0`) alongside a parallel lock-free zero-allocation `.pval` parser.
 - **Compact 2-bit packed reference genotypes + precomputed QC stats**: Only SNPs referenced by annotated genes are retained (`147.5 MB` for `chr19+22` full 1000G EUR -> `~1.4 GB` genome-wide; `46.6 MB` for `chr19+22` PGC3 shared SNP panel -> `~450 MB` genome-wide).
 - **Precomputed full-overlap eigenvalues & 5 Mb gene-gene correlations**:
   - **Fast Path A (100% gene SNP overlap — e.g., shared HapMap3/HRC/UKB/PGC panel)**: Zero genotype decoding, zero BLAS, zero eigensolve! Computes the gene statistic in $O(p)$, runs adaptive GK-61 Imhof on cached eigenvalues, and reads all 5 Mb gene-gene correlations in $O(1)$ from the mmap'd edge table (`0.005 s` for 205,702 edges on `chr19+22`).
   - **Fast Path B (Partial SNP overlap, optional `--r-cap N`)**: Slices the cached upper-triangle LD matrix $R_g$ in $O(p_{\text{obs}}^2)$ without touching `.bed`.
   - **Fast Path C (Partial SNP overlap, default compact `--r-cap 0`)**: Decodes only the active SNPs from mmap'd 2-bit packed rows via 256-entry LUTs, computes block LD via BLAS `cblas_ssyrk` + LAPACK `ssyevd`, and computes ALL 5 Mb gene-gene correlations via **Frobenius Gram-matrix BLAS-3 (`cblas_ssyrk` + chunked-float64 `cblas_sgemm` across 16-gene tiles)** in sliding 256-gene stripes, with exact missing-genotype fallback (`max|dCorr| <= 3.7e-5`, byte-identical `.genes.raw` between partial and full-hit paths!).
 - **Vectorized 53-bit `fast_atan_pos` Imhof + Cramér-Weighted Pigeonhole `1e9` Empirical Backstop**: Branchless 1-ULP SIMD-vectorizable `atan` + LPT descending-size scheduling + zero-collision disjoint-offset `float32` SIMD subblocks + exact 0-bit Cramér-weighted Pigeonhole sparse scanner for extreme GWAS loci (`16×–200×` faster than naive `1e9` scans), plus optional `--exact-imhof` panelled GK-61+CVZ mode and lock-free `std::to_chars` parallel `.genes.raw` output.
-- **Strict thread determinism**: 1 vs 4 vs 8 vs 16 threads produce **byte-for-byte identical** `.genes.out`, `.genes.raw`, and `.gsa.out`.
+- **Clean-room rank-compressed BLAS-3 `snp-wise=top,1` & `snp-wise=multi`**: Supports `--gene-model snp-wise=mean|top,1|multi` and `--seed <N>` via 250-SNP block partitioning, low-rank LD eigendecomposition (`ssyevd`), batched BLAS-3 `cblas_sgemm` MVN simulation with monotonic $\max_i Z_i^2$ reduction (zero `ibeta`/`erfc` calls inside the simulation loop), exact Sidak upper-bound clamping, smooth $\text{Beta}(1, M_{\text{eff}})$ tail backstop, block-scaled 97.5%-variance PCA `NPARAM`, Brown's df=2 correlated aggregation (`P_MULTI`), and packed-Gram BLAS-3 97.5%-PC subspace `.genes.raw` gene-gene correlations (`r_multi = 0.5 * (r_mean + r_top1)`). Verified on `chr22` 8-gene `multi` (**`0.041 s`** @ 16T vs official `164.0 s` → **~4,000×**; `max|dZ|=0.0645`, `max|dNPARAM|=3`, `.genes.raw` `r=0.9953`, `max|dCorr|=0.0445`), full `chr22` 432-gene `multi` (**`1.28 s`** @ 8T), and `1T==4T==16T` 0-byte SHA-256 determinism.
+- **Strict thread determinism**: 1 vs 4 vs 8 vs 16 threads produce **byte-for-byte identical** `.genes.out`, `.genes.raw`, and `.gsa.out` across `mean`, `top,1`, `multi`, and Stage C.
 
 ### 2. Batched BLAS GLS Engine + Zero-Copy mmap `.gsac` v2 Cache (Stage C)
 For `--gene-results <file.genes.raw> --gene-covar <ctd.txt>` and `--set-annot <sets.txt>`:
@@ -78,10 +79,18 @@ blood build --opt=3 -o=blood_annotate
 
 ### 3. Stage B: Warm Cached Gene Analysis (Repeat for 10–1,000 GWAS Traits)
 ```bash
+# Default SNP-wise Mean model:
 ./magma-cache --ld-cache g1000_eur_w35_10.mldc \
   --pval trait.pval ncol=N \
   --threads 16 \
   --out trait_magma
+
+# Or ultra-fast clean-room multi-model (snp-wise=mean + snp-wise=top,1):
+./magma-cache --ld-cache g1000_eur_w35_10.mldc \
+  --pval trait.pval ncol=N \
+  --gene-model snp-wise=multi --seed 12345 \
+  --threads 16 \
+  --out trait_magma_multi
 ```
 
 ### 4. Stage C: Batched Cell-Type / Gene-Set Enrichment (Repeat Across CTDs)
