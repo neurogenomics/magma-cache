@@ -1,0 +1,39 @@
+namespace blood_annotate
+
+test "parse_chr_codes" {
+    assert parse_chr_code("1") == 1
+    assert parse_chr_code("chr22") == 22
+    assert parse_chr_code("CHR19") == 19
+    assert parse_chr_code("X") == 23
+    assert parse_chr_code("chrY") == 24
+    assert parse_chr_code("XY") == 25
+    assert parse_chr_code("MT") == 26
+    assert parse_chr_code("invalid") == -1
+}
+
+test "annotate_strand_aware_window" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("genes.loc", std.bytes.of_str("G1 1 100000 110000 +\nG2 1 100000 110000 -\n"))?
+        std.sys.Fs.write("snps.bim", std.bytes.of_str("1 rs_up 0 70000 A G\n1 rs_in 0 105000 A G\n1 rs_dn 0 135000 A G\n"))?
+        annotate("genes.loc", "snps.bim", "out.annot", 35000, 10000)?
+        let txt = std.sys.Fs.read_text("out.annot")?
+        assert txt.contains("# window_up = 35000")
+        assert txt.contains("# window_down = 10000")
+        // G1 (+) gets [65000, 120000] -> rs_up, rs_in
+        assert txt.contains("G1\t1:65000:120000\trs_up\trs_in\n")
+        // G2 (-) gets [90000, 145000] -> rs_in, rs_dn
+        assert txt.contains("G2\t1:90000:145000\trs_in\trs_dn\n")
+    }
+}
+
+test "annotate_three_col_snp_loc" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("genes.loc", std.bytes.of_str("G1 22 500 1000 +\n"))?
+        std.sys.Fs.write("snps.loc", std.bytes.of_str("rs1 22 400\nrs2 22 750\nrs3 22 1500\n"))?
+        annotate("genes.loc", "snps.loc", "out3.annot", 0, 0)?
+        let txt = std.sys.Fs.read_text("out3.annot")?
+        assert txt.contains("G1\t22:500:1000\trs2\n")
+        assert !txt.contains("rs1")
+        assert !txt.contains("rs3")
+    }
+}

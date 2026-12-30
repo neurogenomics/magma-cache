@@ -1,0 +1,5 @@
+Package {
+    name: "blood_annotate"
+    version: "0.1.0"
+    entry: "blood_annotate.main"
+}

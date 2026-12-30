@@ -1,0 +1,293 @@
+namespace blood_annotate
+
+struct Gene {
+    id: str,
+    chr: i64,
+    start: u64,
+    stop: u64,
+}
+
+fn parse_chr_code(s: str) -> i64 {
+    let t = s.trim()
+    let b = std.bytes.of_str(t)
+    parse_chr_bytes(b.view_of(), 0, b.len())
+}
+
+fn chr_label(c: i64) -> str {
+    if c == 23 { return "X" }
+    if c == 24 { return "Y" }
+    if c == 25 { return "XY" }
+    if c == 26 { return "MT" }
+    std.text.show(c)
+}
+
+fn parse_u64_bytes(buf: [u8], lo: u64, hi: u64) -> i64 {
+    if lo >= hi { return -1 }
+    let v: u64 = 0
+    let i = lo
+    while i < hi {
+        let b = buf[i]
+        if b < 48 || b > 57 { return -1 }
+        v = v * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    v.to_i64()
+}
+
+fn parse_chr_bytes(buf: [u8], lo: u64, hi: u64) -> i64 {
+    let a = lo
+    if hi - a >= 3 && (buf[a] == 99 || buf[a] == 67) && (buf[a + 1] == 104 || buf[a + 1] == 72) && (buf[a + 2] == 114 || buf[a + 2] == 82) {
+        a = a + 3
+    }
+    if a >= hi { return -1 }
+    let len = hi - a
+    if len == 1 && (buf[a] == 88 || buf[a] == 120) { return 23 }
+    if len == 1 && (buf[a] == 89 || buf[a] == 121) { return 24 }
+    if len == 1 && (buf[a] == 77 || buf[a] == 109) { return 26 }
+    if len == 2 && (buf[a] == 88 || buf[a] == 120) && (buf[a + 1] == 89 || buf[a + 1] == 121) { return 25 }
+    if len == 2 && (buf[a] == 77 || buf[a] == 109) && (buf[a + 1] == 84 || buf[a + 1] == 116) { return 26 }
+    let v = parse_u64_bytes(buf, a, hi)
+    if v >= 1 && v <= 26 { return v }
+    -1
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+pub fn annotate(gene_loc: str, snp_loc: str, out_path: str, up_bp: u64, dn_bp: u64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let gtext = std.sys.Fs.read_text(gene_loc)?
+    let genes_by_chr: Vec<Vec<Gene>> = Vec.with_capacity(27)
+    let ci: u64 = 0
+    while ci < 27 {
+        genes_by_chr.push(Vec.new())
+        ci = ci + 1
+    }
+
+    let do_window = up_bp > 0 || dn_bp > 0
+    let read_strand = do_window && up_bp != dn_bp
+    let total_genes: u64 = 0
+
+    for line in gtext.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let toks: Vec<str> = Vec.with_capacity(6)
+        let bytes = std.bytes.of_str(trimmed)
+        let blen = bytes.len()
+        let pos: u64 = 0
+        while pos < blen {
+            while pos < blen && is_ws(bytes[pos]) { pos = pos + 1 }
+            if pos >= blen { break }
+            let t0 = pos
+            while pos < blen && !is_ws(bytes[pos]) { pos = pos + 1 }
+            toks.push(trimmed[t0..pos].clone())
+        }
+        if toks.len() < 4 { continue }
+        let strand_flip = false
+        if read_strand {
+            if toks.len() >= 5 && (toks[4] == "+" || toks[4] == "-") {
+                strand_flip = toks[4] == "-"
+            } else if total_genes == 0 {
+                read_strand = false
+            } else {
+                continue
+            }
+        }
+        let chr = parse_chr_code(toks[1])
+        if chr <= 0 { continue }
+        let gs_b = std.bytes.of_str(toks[2])
+        let ge_b = std.bytes.of_str(toks[3])
+        let gs_i = parse_u64_bytes(gs_b.view_of(), 0, gs_b.len())
+        let ge_i = parse_u64_bytes(ge_b.view_of(), 0, ge_b.len())
+        if gs_i < 0 || ge_i <= gs_i { continue }
+        let gs = gs_i.to_u64()
+        let ge = ge_i.to_u64()
+        if do_window {
+            let u = if strand_flip { dn_bp } else { up_bp }
+            let d = if strand_flip { up_bp } else { dn_bp }
+            gs = if gs < u { 0 } else { gs - u }
+            ge = ge + d
+        }
+        genes_by_chr[chr.to_u64()].push(Gene { id: toks[0].clone(), chr: chr, start: gs, stop: ge })
+        total_genes = total_genes + 1
+    }
+
+    // Sort per chr by (start, stop) and build flat search arrays + SNP offset lists
+    let starts_by_chr: Vec<Vec<u64>> = Vec.with_capacity(27)
+    let max_stop_by_chr: Vec<Vec<u64>> = Vec.with_capacity(27)
+    let snp_lo_by_chr: Vec<Vec<Vec<u64>>> = Vec.with_capacity(27)
+    let snp_hi_by_chr: Vec<Vec<Vec<u64>>> = Vec.with_capacity(27)
+    ci = 0
+    while ci < 27 {
+        genes_by_chr[ci].sort_by(|a, b| {
+            if a.start < b.start { std.Ordering.Less }
+            else if a.start > b.start { std.Ordering.Greater }
+            else if a.stop < b.stop { std.Ordering.Less }
+            else if a.stop > b.stop { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        let n = genes_by_chr[ci].len()
+        let st: Vec<u64> = Vec.with_capacity(n)
+        let ms: Vec<u64> = Vec.with_capacity(n)
+        let slo: Vec<Vec<u64>> = Vec.with_capacity(n)
+        let shi: Vec<Vec<u64>> = Vec.with_capacity(n)
+        let rmax: u64 = 0
+        let j: u64 = 0
+        while j < n {
+            st.push(genes_by_chr[ci][j].start)
+            if genes_by_chr[ci][j].stop > rmax { rmax = genes_by_chr[ci][j].stop }
+            ms.push(rmax)
+            slo.push(Vec.new())
+            shi.push(Vec.new())
+            j = j + 1
+        }
+        starts_by_chr.push(move st)
+        max_stop_by_chr.push(move ms)
+        snp_lo_by_chr.push(move slo)
+        snp_hi_by_chr.push(move shi)
+        ci = ci + 1
+    }
+
+    // Stream raw SNP file bytes directly with zero per-line string allocations!
+    let sbytes = std.sys.Fs.read(snp_loc)?
+    let slen = sbytes.len()
+    let is_bim = snp_loc.ends_with(".bim")
+    let p: u64 = 0
+
+    while p < slen {
+        let le = p
+        while le < slen && sbytes[le] != 10 { le = le + 1 }
+        let cur = p
+        p = if le < slen { le + 1 } else { slen }
+
+        // Token 0
+        while cur < le && is_ws(sbytes[cur]) { cur = cur + 1 }
+        if cur >= le { continue }
+        let t0a = cur
+        while cur < le && !is_ws(sbytes[cur]) { cur = cur + 1 }
+        let t0b = cur
+
+        // Token 1
+        while cur < le && is_ws(sbytes[cur]) { cur = cur + 1 }
+        if cur >= le { continue }
+        let t1a = cur
+        while cur < le && !is_ws(sbytes[cur]) { cur = cur + 1 }
+        let t1b = cur
+
+        // Token 2
+        while cur < le && is_ws(sbytes[cur]) { cur = cur + 1 }
+        if cur >= le { continue }
+        let t2a = cur
+        while cur < le && !is_ws(sbytes[cur]) { cur = cur + 1 }
+        let t2b = cur
+
+        let rs_a = t0a
+        let rs_b = t0b
+        let chr_a = t1a
+        let chr_b = t1b
+        let pos_a = t2a
+        let pos_b = t2b
+
+        if is_bim {
+            // Token 3 for .bim position
+            while cur < le && is_ws(sbytes[cur]) { cur = cur + 1 }
+            if cur >= le { continue }
+            let t3a = cur
+            while cur < le && !is_ws(sbytes[cur]) { cur = cur + 1 }
+            let t3b = cur
+            chr_a = t0a; chr_b = t0b
+            rs_a = t1a; rs_b = t1b
+            pos_a = t3a; pos_b = t3b
+        }
+
+        let chr = parse_chr_bytes(sbytes.view_of(), chr_a, chr_b)
+        if chr <= 0 { continue }
+        let pos_i = parse_u64_bytes(sbytes.view_of(), pos_a, pos_b)
+        if pos_i < 0 { continue }
+        let pos = pos_i.to_u64()
+        let cu = chr.to_u64()
+        let ng = starts_by_chr[cu].len()
+        if ng == 0 { continue }
+
+        // Binary search upper_bound(starts, pos)
+        let lo: u64 = 0
+        let hi: u64 = ng
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if starts_by_chr[cu][mid] <= pos {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo == 0 { continue }
+        let idx = lo - 1
+        if max_stop_by_chr[cu][idx] < pos { continue }
+
+        loop {
+            if max_stop_by_chr[cu][idx] < pos { break }
+            if genes_by_chr[cu][idx].stop >= pos {
+                snp_lo_by_chr[cu][idx].push(rs_a)
+                snp_hi_by_chr[cu][idx].push(rs_b)
+            }
+            if idx == 0 { break }
+            idx = idx - 1
+        }
+    }
+
+    // Build output buffer in one pass
+    let out = std.bytes.Bytes.with_capacity(slen / 2 + 4096)
+    out.push_str("# window_up = ")
+    out.push_u64(up_bp)
+    out.push_str("\n# window_down = ")
+    out.push_u64(dn_bp)
+    out.push_byte(10)
+
+    ci = 1
+    while ci < 27 {
+        let ng = genes_by_chr[ci].len()
+        if ng > 0 {
+            let clab = chr_label(ci.to_i64())
+            let j: u64 = 0
+            while j < ng {
+                let nsnps = snp_lo_by_chr[ci][j].len()
+                if nsnps > 0 {
+                    out.push_str(genes_by_chr[ci][j].id)
+                    out.push_byte(9)
+                    out.push_str(clab)
+                    out.push_byte(58)
+                    out.push_u64(genes_by_chr[ci][j].start)
+                    out.push_byte(58)
+                    out.push_u64(genes_by_chr[ci][j].stop)
+                    let k: u64 = 0
+                    while k < nsnps {
+                        out.push_byte(9)
+                        let a = snp_lo_by_chr[ci][j][k]
+                        let b = snp_hi_by_chr[ci][j][k]
+                        out.push_bytes(sbytes.view_of()[a..b])
+                        k = k + 1
+                    }
+                    out.push_byte(10)
+                }
+                j = j + 1
+            }
+        }
+        ci = ci + 1
+    }
+
+    std.sys.Fs.write(out_path, std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 5 {
+        std.sys.Stdio.eprintln("Usage: blood_annotate <gene_loc> <snp_loc> <out_path> <up_bp> <down_bp>")
+        return
+    }
+    let up_bp = std.num.parse_u64(args[3])?
+    let dn_bp = std.num.parse_u64(args[4])?
+    annotate(args[0], args[1], args[2], up_bp, dn_bp)?
+}

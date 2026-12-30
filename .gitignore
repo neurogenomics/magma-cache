@@ -1,0 +1,9 @@
+magma-cache
+tests/test_math
+tests/__pycache__/
+blood_annotate/blood_annotate
+blood_annotate/.blood/
+*.mldc
+*.gsac
+*.o
+*.dSYM/
