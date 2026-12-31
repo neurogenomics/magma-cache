@@ -148,12 +148,15 @@ All measurements come from [`tests/bench_abba.py`](tests/bench_abba.py) saved in
 
 ## Verified Full-Genome Benchmarks (Linux x86_64, 16-Core AMD EPYC 7742)
 
-Measured on the full human genome (`18,257` genes, `22.66M` 1000G EUR reference SNPs with `<bfile>.synonyms`, `7.64M` PGC3 SCZ GWAS rows, `981,197` gene-gene correlation pairs, and `200` CELLxGENE cell types):
+Measured on the full human genome (`18,257` genes, `22.66M` 1000G EUR reference SNPs with auto-detected `<bfile>.synonyms` resolving `6.02M` synonym IDs, `7.64M` PGC3 SCZ GWAS rows, `981,197` gene-gene correlation pairs, and `200` real CELLxGENE cell types):
 
-| Benchmark (16 threads, v1 Linux x86_64 baseline) | Official MAGMA v1.10 | `magma-cache` | Speedup | Cache Size | Parity vs Official |
+| Benchmark (16 threads, v3 release) | Official MAGMA v1.10 | `magma-cache` | Speedup | Cache Size / Peak RSS | Parity vs Official |
 |---|---:|---:|---:|---:|---|
-| **Stage B1 Warm Partial** (33% overlap, full ref cache) | `1,377.98 s` | **`32.91 s`** | **41.9×** | 2.69 GB (built in `115.5 s`) | `0 / 18,257` NSNPS errs; `r = 0.99999999999932`; `max|dCorr| = 1.0e-5` |
-| **Stage B1 Warm Full-Hit** (100% shared SNP panel) | `1,377.98 s` | **`16.93 s`** | **81.4×** | 995 MB (built in `42.4 s`) | **Exact 0-byte SHA-256 identical to partial** |
-| **Stage C Warm** (`--gsa-cache`, `18,257g × 200` cell types) | `13.26 s` | **`0.340 s`** | **39.0×** | 86.5 MB | `BETA=0.0`, `SE=0.0`, `log10(P)=0.0` |
-
-*(Linux x86_64 numbers above reflect the v1 release baseline; v2 optimizations—vectorized 53-bit `fast_atan_pos`, Cramér-weighted Pigeonhole empirical scanner, chunked-float64 Gram BLAS-3, `std::to_chars`, and zero-copy mmap `.gsac` v2—already deliver an additional `3.5×–14×` speedup on macOS arm64 above and will be backfilled on Linux x86_64.)*
+| **Stage A (`--annotate`, 22.66M SNPs → 19,142g)** | `23.00 s` (596 MB) | **`3.15 s`** (`2.76 s` warm) | **7.3×** | — / `940 MB` | **Exact 0-byte diff** |
+| **Stage B1 Warm Full-Hit** (100% shared panel, 16T) | `1,377.98 s` (1.37 GB) | **`2.91 s`** (`3.19 s` mean) | **473.5×** (**432×** mean) | `995 MB` (built in `46.5 s`) / **`917 MB`** | `0/18,257` NSNPS errs; `P` `r=0.999999999979`; corrs `r=0.99999999999914`, `max|dCorr|=1.1e-5` |
+| **Stage B1 Warm Full-Hit** (100% shared panel, 1T) | `1,377.98 s` (1.37 GB) | **`30.18 s`** | **45.7×** | `995 MB` / **`720 MB`** | **Exact 0-byte SHA-256 identical to 16T & partial** |
+| **Stage B1 Warm Partial** (33% overlap, full ref, 16T) | `1,377.98 s` (1.37 GB) | **`15.18 s`** (`15.96 s` mean) | **90.8×** (**86.3×** mean) | `2.69 GB` (built in `60.2 s`) / `3.77 GB` | **5/5 exact SHA-256** (`fh 1T/16T == part 16T`) |
+| **Stage B1 10-GWAS Full Genome** (shared panel, 16T) | `~13,780 s` (3.83 h) | **`75.6 s`** (`29.1 s` warm) | **182×** (**474×** warm) | `995 MB` / **`917 MB`** | Verified above |
+| **Stage B2 `snp-wise=multi`** (25-gene subset, 22 valid) | `47.47 s` (1.37 GB) | **`0.529 s`** (`1.085 s` ABBA) | **89.8×** (**43.8×** ABBA) | `1.34 MB` / **`190 MB`** (7.2× less RAM) | `1T==16T` SHA-256; `P_MULTI` `r=0.9988`; `P_TOP1` `r=0.9969`; corrs `r=0.9929` |
+| **Stage C Cold** (`18,257g × 200` cell types, 16T) | `12.60 s` (147 MB) | **`0.935 s`** | **13.5×** | — / `332 MB` | **EXACT `0.0/0.0/0.0/0.0`** (`BETA/BETA_STD/SE/P`) |
+| **Stage C Warm** (`--gsa-cache` v2, `18,257g × 200` ct) | `12.52 s` (147 MB) | **`0.180 s`** (`0.508 s` ABBA) | **69.4×** (**24.7×** ABBA) | `94 MB` / `238 MB` | **4/4 exact SHA-256** (`cold == 1T == 4T == 16T`) |
